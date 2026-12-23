@@ -6,3 +6,8 @@ xcuserdata/
 DerivedData/
 *.app
 .DS_Store
+
+!Companion/Insomnia.xcodeproj/
+!Companion/Insomnia.xcodeproj/project.pbxproj
+!Companion/Insomnia.xcodeproj/xcshareddata/
+*.insomnia
