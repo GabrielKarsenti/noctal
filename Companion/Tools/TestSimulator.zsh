@@ -12,12 +12,13 @@ export INSOMNIA_SIM_CHECK_DIR="$docs"
 [[ ! -e "$docs/temporary-test.json" && ! -e "$docs/transport-ok.txt" ]]
 filter=PhoneMonitorTests.testOptionalLiveSimulator
 args=(--insomnia-transport-test)
-if [[ "${2:-}" == controls ]]; then
+if [[ "${2:-}" == relay ]]; then export INSOMNIA_SIM_RELAY=1; fi
+if [[ "${2:-}" == controls || "${2:-}" == relay ]]; then
     export INSOMNIA_SIM_CONTROLS=1
     filter=PhoneMonitorTests.testOptionalSimulatorControls
     args+=(--insomnia-control-test)
 fi
-nice -n 15 swift test --jobs 4 --filter "$filter" &
+nice -n 15 swift test --jobs 4 --scratch-path "${INSOMNIA_SCRATCH:-.build}" --filter "$filter" &
 testpid=$!
 for attempt in {1..1200}; do
     if [[ -s "$docs/temporary-test.json" ]]; then
