@@ -152,7 +152,7 @@ struct SettingsView: View {
         } header: {
             Text("Lid-close actions")
         } footer: {
-            Text("Every Dock app that is not an agent app, an Apple app, Docker Desktop or a built-in protected app (editors, AI apps, Tailscale, local model servers) is stopped with SIGSTOP and resumed when the lid opens. Apps on the list above are always frozen; agent apps never are. The display brightness and keyboard backlight are saved, set to zero and restored when the lid opens. If Insomnia is not running when you open the lid, press the brightness-up key.")
+            Text("Every Dock app that is not an agent app, an Apple app, Docker Desktop or a built-in protected app (editors, AI apps, Tailscale, local model servers) is stopped with SIGSTOP and resumed when the lid opens. Apps on the list above are always frozen; agent apps never are. The display brightness and keyboard backlight are saved, set to zero and restored when the lid opens. If Noctal is not running when you open the lid, press the brightness-up key.")
         }
     }
 

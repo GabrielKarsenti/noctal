@@ -101,8 +101,8 @@ final class UIStartupTests: XCTestCase {
         XCTAssertNil(rig.model.startError)
         // The typed value survives the wait, in case the start is refused.
         XCTAssertEqual(rig.model.input.total, 86400)
-        // The host lays out the pending text, so the item is wider than the bare mark.
-        XCTAssertGreaterThan(rig.measuredWidth(), idleWidth)
+        // The pending state changes the eye while the text belongs in the popover.
+        XCTAssertEqual(rig.measuredWidth(), idleWidth, accuracy: 0.001)
 
         await gate.open()
         let ok = await waitUntil { rig.manager.isActive && rig.model.phase == .running }
@@ -183,10 +183,10 @@ final class UIStartupTests: XCTestCase {
         XCTAssertEqual(rig.model.input.total, 86400)
         XCTAssertEqual(rig.model.startError, MenuBarModel.startFailedText)
         XCTAssertFalse(rig.manager.isActive)
-        // The pills with the error are wider than the pills alone were.
+        // An error must not displace other items in the menu bar.
         let withError = rig.measuredWidth()
         rig.model.startError = nil
-        XCTAssertGreaterThan(withError, rig.measuredWidth())
+        XCTAssertEqual(withError, rig.measuredWidth(), accuracy: 0.001)
     }
 
     @MainActor
@@ -340,11 +340,11 @@ final class UIStartupTests: XCTestCase {
         XCTAssertTrue(rig.model.phase.showsRunningControls)
         XCTAssertEqual(rig.measuredWidth(), idleWidth)
 
-        // A confirmed session lays the controls out.
+        // A confirmed session still has the same footprint in the menu bar.
         await rig.manager.start(duration: 3600)
         let ok = await waitUntil { rig.manager.isActive && rig.model.phase == .running }
         XCTAssertTrue(ok)
-        XCTAssertGreaterThan(rig.measuredWidth(), idleWidth)
+        XCTAssertEqual(rig.measuredWidth(), idleWidth, accuracy: 0.001)
     }
 
     // MARK: Pure transitions

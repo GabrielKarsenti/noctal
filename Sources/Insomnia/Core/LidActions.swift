@@ -53,8 +53,12 @@ final class LidActions {
             let ticket = manager.endTicket
             let config = manager.config
 
-            if config.darkenDisplayOnLidClose {
+            if config.keepDisplayAwake || config.darkenDisplayOnLidClose {
                 darkenSavingCurrent(manager)
+            }
+            if config.darkenDisplayOnLidClose {
+                darkenKeyboardSavingCurrent(manager)
+                if !config.keepDisplayAwake { requestDisplaySleep() }
             }
 
             if config.muteOnLidClose {
@@ -89,6 +93,17 @@ final class LidActions {
         manager.resumeCountdown()
     }
 
+    /// Reapply zero after a lid transition or a system brightness adjustment.
+    /// Keep the original journal entry until the display is restored.
+    func maintainClosedDisplay(whileClosed: @escaping @MainActor @Sendable () -> Bool) async {
+        guard let manager, manager.isActive, manager.config.keepDisplayAwake, whileClosed() else { return }
+        await manager.runExclusive("closed display brightness") { [self, manager] in
+            guard manager.isActive, manager.config.keepDisplayAwake, whileClosed(), !Task.isCancelled else { return }
+            if manager.state.savedDisplayBrightness != nil, (try? display.readBrightness()) == 0 { return }
+            darkenSavingCurrent(manager)
+        }
+    }
+
     // MARK: Private
 
     /// With `pmset disablesleep 1` macOS never turns the built-in panel or
@@ -119,6 +134,11 @@ final class LidActions {
     /// restoring 0 would leave the backlight off for good.
     private func darkenSavingCurrent(_ manager: SessionManager) {
         do {
+            if let saved = manager.state.savedDisplayBrightness {
+                try display.setBrightness(0)
+                Log.info("display darkened again (restore brightness \(saved))")
+                return
+            }
             let current = try display.readBrightness()
             let value: Float
             if let sampled = sampler?.last?.display {
@@ -149,7 +169,9 @@ final class LidActions {
         } catch {
             Log.error("display darken on lid close skipped: \(error.localizedDescription)")
         }
+    }
 
+    private func darkenKeyboardSavingCurrent(_ manager: SessionManager) {
         do {
             if let current = try keyboard.readBrightness() {
                 let value: Float?
@@ -180,7 +202,9 @@ final class LidActions {
         } catch {
             Log.error("keyboard backlight on lid close skipped: \(error.localizedDescription)")
         }
+    }
 
+    private func requestDisplaySleep() {
         do {
             try display.requestSleep()
             Log.info("display sleep requested")

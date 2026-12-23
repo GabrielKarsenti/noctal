@@ -55,7 +55,8 @@ final class UIStatusTests: XCTestCase {
 
         model.visiblePills = 0
         let hidden = width()
-        XCTAssertGreaterThan(hidden, idleWidth, "the slots are in the layout from the first frame")
+        XCTAssertGreaterThanOrEqual(idleWidth, 24)
+        XCTAssertEqual(hidden, idleWidth, accuracy: 0.001, "the eye is the only content in the status item")
         model.visiblePills = DurationInput.Field.allCases.count
         XCTAssertEqual(width(), hidden, accuracy: 0.001, "the stagger is scale and opacity only")
 
@@ -516,26 +517,15 @@ final class UIStatusTests: XCTestCase {
         XCTAssertEqual(controller.model.phase, .idle)
         try? await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(controller.widthTarget, lab.widthWithoutSlots(phase: .idle), "the width moves on the layout's report")
-        XCTAssertEqual(lab.probe.applied.count, written + 1, "one write, after the slots left")
+        XCTAssertEqual(lab.probe.applied.count, written, "closing keeps the fixed icon width")
         XCTAssertEqual(lab.probe.applied.last, controller.widthTarget)
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
     }
 
-    /// The status item's width target is meant to change once per open and
-    /// once per close: the slots arrive with the phase, and the close heads
-    /// for the width the layout will have once they leave, which is the
-    /// width the layout then reports (so that report does not count twice).
-    /// Same over a live session, where the countdown and the ring swap with
-    /// the slots.
-    ///
-    /// What is measured is the count of distinct targets. Animations do not
-    /// render in this background-only test process (an animated layout
-    /// change reports its end value only), so this pins the discrete
-    /// relayouts; per-frame interpolation of an animated layout width is kept
-    /// out by setting the layout state outside any animation, which this
-    /// cannot see.
+    /// The dropdown owns the session controls, so changing phase must never
+    /// move the status item or its neighbors. Retain all phase checks.
     @MainActor
-    func testTheStatusItemWidthTargetChangesOncePerOpenAndOncePerClose() async throws {
+    func testStatusItemKeepsItsInstalledWidthAcrossOpenCloseAndSessionChanges() async throws {
         let lab = Lab()
         defer { lab.tearDown() }
         let controller = lab.controller
@@ -547,34 +537,34 @@ final class UIStatusTests: XCTestCase {
         controller.expand(mode: .start)
         await lab.settleOpen()
         XCTAssertEqual(controller.model.visiblePills, DurationInput.Field.allCases.count)
-        XCTAssertEqual(controller.widthTargetChangeCount, 2, "open: one relayout")
-        XCTAssertGreaterThanOrEqual(controller.hostWidth, controller.widthTarget, "open: the host grew to the pills' width")
+        XCTAssertEqual(controller.widthTargetChangeCount, 1, "open keeps the installed width")
+        XCTAssertEqual(controller.hostWidth, controller.widthTarget, "the host fits the fixed icon")
 
         controller.collapse()
         await lab.settleClose()
         XCTAssertEqual(controller.model.phase, .idle)
         XCTAssertFalse(controller.model.slotsPresent)
-        XCTAssertEqual(controller.widthTargetChangeCount, 3, "close: one relayout")
+        XCTAssertEqual(controller.widthTargetChangeCount, 1, "close keeps the installed width")
 
         await manager.start(duration: 3600)
         try? await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(controller.model.phase, .running)
-        XCTAssertEqual(controller.widthTargetChangeCount, 4, "countdown and ring: one relayout")
+        XCTAssertEqual(controller.widthTargetChangeCount, 1, "countdown and ring keeps the installed width")
 
         controller.expand(mode: .extend)
         await lab.settleOpen()
-        XCTAssertEqual(controller.widthTargetChangeCount, 5, "open over a session: one relayout")
+        XCTAssertEqual(controller.widthTargetChangeCount, 1, "open over a session keeps the installed width")
 
         controller.collapse()
         await lab.settleClose()
         XCTAssertEqual(controller.model.phase, .running)
         XCTAssertFalse(controller.model.slotsPresent)
-        XCTAssertEqual(controller.widthTargetChangeCount, 6, "close to the countdown: one relayout")
-        XCTAssertEqual(lab.probe.applied.count, 6, "and one write each")
+        XCTAssertEqual(controller.widthTargetChangeCount, 1, "close to the countdown keeps the installed width")
+        XCTAssertEqual(lab.probe.applied.count, 1, "only installation writes the icon width")
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
         XCTAssertEqual(
-            lab.probe.slotsAtWrite, [false, true, false, false, true, false],
-            "opens are written with the slots in, closes only once they are out"
+            lab.probe.slotsAtWrite, [false],
+            "the status item is sized only at installation"
         )
     }
 
@@ -678,8 +668,8 @@ final class UIStatusTests: XCTestCase {
             controller.model.pendingCountdown
         )
         try? await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(controller.widthTarget, lab.widthWithoutSlots(phase: .starting), "the width snaps once, after the slots left")
-        XCTAssertEqual(lab.probe.applied.count, written + 1)
+        XCTAssertEqual(controller.widthTarget, lab.widthWithoutSlots(phase: .starting), "the status item keeps the idle footprint")
+        XCTAssertEqual(lab.probe.applied.count, written, "the countdown stays inside the dropdown")
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
 
         await gate.open()
@@ -851,7 +841,7 @@ final class UIStatusTests: XCTestCase {
         XCTAssertTrue(controller.model.startErrorShown)
         XCTAssertEqual(controller.model.phase, .entering(.start))
         let withLabel = controller.widthTarget
-        XCTAssertGreaterThan(withLabel, pillsWidth, "the layout reported the label's extra")
+        XCTAssertEqual(withLabel, pillsWidth, "failure text belongs in the dropdown")
         XCTAssertEqual(lab.probe.applied.last, withLabel)
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
 
@@ -867,7 +857,7 @@ final class UIStatusTests: XCTestCase {
         await lab.settleClose()
         XCTAssertFalse(controller.model.slotsPresent)
         XCTAssertNil(controller.model.startError, "cleared with the slots")
-        XCTAssertEqual(lab.probe.applied.count, written + 1, "one write, after the slots left")
+        XCTAssertEqual(lab.probe.applied.count, written, "closing keeps the fixed icon width")
         XCTAssertEqual(lab.probe.writesWhileFolding, 0, lab.probe.foldingWrites.joined(separator: "; "))
         let confirmBy = Date().addingTimeInterval(2)
         while controller.model.phase != .running, Date() < confirmBy {
@@ -903,7 +893,7 @@ final class UIStatusTests: XCTestCase {
         await lab.settleClose()
         XCTAssertEqual(controller.model.startError, MenuBarModel.startFailedText)
         let withLabel = controller.widthTarget
-        XCTAssertGreaterThan(withLabel, pillsWidth)
+        XCTAssertEqual(withLabel, pillsWidth)
 
         // Esc, then the eye a moment into the fold.
         controller.collapse()

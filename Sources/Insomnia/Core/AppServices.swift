@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.pwr_mgt
 import Observation
 
 /// Everything the menu shows about the machine. Updated by AppServices on
@@ -69,6 +70,8 @@ final class AppServices {
     private var browserTasks: [Task<Void, Never>] = []
     private var sampleTimer: (any DispatchSourceTimer)?
     private var postOpenSampleTask: Task<Void, Never>?
+    private var lidBrightnessTask: Task<Void, Never>?
+    private var displayWakeAssertion: IOPMAssertionID?
     private(set) var running = false
 
     init(
@@ -117,16 +120,23 @@ final class AppServices {
         // rescaled value: sample once more just before the mode goes on
         // and keep that sample until it is off (spec section 4).
         manager.willEnableLowPower = { [weak self] in self?.sampleBrightnessIfLidOpen() }
-        sampler.displayHeld = { [weak manager] in manager?.state.lowPowerSetByUs ?? false }
+        sampler.displayHeld = { [weak manager] in
+            manager?.state.lowPowerSetByUs == true || manager?.state.savedDisplayBrightness != nil
+        }
 
         lid.onChange = { [weak self] closed in self?.lidChanged(closed) }
         lid.start()
         status.lidClosed = lid.isClosed
+        syncDisplayWake()
         sampleBrightnessIfLidOpen()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + Self.sampleInterval, repeating: Self.sampleInterval, leeway: Self.sampleLeeway)
         timer.setEventHandler { [weak self] in
-            Task { @MainActor in self?.sampleBrightnessIfLidOpen() }
+            Task { @MainActor in
+                guard let self else { return }
+                await self.refreshLidBrightness()
+                self.sampleBrightnessIfLidOpen()
+            }
         }
         sampleTimer = timer
         timer.resume()
@@ -162,6 +172,7 @@ final class AppServices {
     func stop() {
         guard running else { return }
         running = false
+        syncDisplayWake()
         lid.stop()
         lid.onChange = nil
         lidSimulation.stop()
@@ -172,6 +183,8 @@ final class AppServices {
         sampleTimer = nil
         postOpenSampleTask?.cancel()
         postOpenSampleTask = nil
+        lidBrightnessTask?.cancel()
+        lidBrightnessTask = nil
         networkTask?.cancel()
         networkTask = nil
         for task in lidTasks { task.cancel() }
@@ -254,10 +267,42 @@ final class AppServices {
         powerChanged()
     }
 
+    /// The assertion belongs to this process and is released by macOS on exit.
+    @discardableResult
+    func syncDisplayWake() -> String? {
+        let shouldHold = running && manager?.config.keepDisplayAwake == true
+        if shouldHold, displayWakeAssertion == nil {
+            var id: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Noctal: Keep display awake" as CFString,
+                &id
+            )
+            guard result == kIOReturnSuccess else {
+                let message = "Could not keep the display awake (IOKit error \(result))."
+                Log.error(message)
+                return message
+            }
+            displayWakeAssertion = id
+            if status.lidClosed { scheduleLidBrightnessCheck(after: .zero) }
+        } else if !shouldHold, let id = displayWakeAssertion {
+            let result = IOPMAssertionRelease(id)
+            guard result == kIOReturnSuccess else {
+                let message = "Could not release the display wake assertion (IOKit error \(result))."
+                Log.error(message)
+                return message
+            }
+            displayWakeAssertion = nil
+        }
+        return nil
+    }
+
     // MARK: Private
 
     private func lidChanged(_ closed: Bool) {
         status.lidClosed = closed
+        lidBrightnessTask?.cancel()
         guard let actions = lidActions else { return }
         let previous = lidTasks.last
         let task = Task { @MainActor in
@@ -270,9 +315,34 @@ final class AppServices {
             // floors now that the lid transaction is done. Queued on the
             // floor chain, so it stays serialized with battery events.
             self.powerChanged()
+            if self.status.lidClosed == closed {
+                self.scheduleLidBrightnessCheck(after: .seconds(2))
+            }
             if !closed { self.scheduleSampleAfterOpen() }
         }
         lidTasks.append(task)
+    }
+
+    private func scheduleLidBrightnessCheck(after delay: Duration) {
+        lidBrightnessTask?.cancel()
+        lidBrightnessTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.refreshLidBrightness()
+        }
+    }
+
+    private func refreshLidBrightness() async {
+        guard running, let manager, manager.config.keepDisplayAwake else { return }
+        if status.lidClosed {
+            await lidActions?.maintainClosedDisplay { [weak self] in
+                self?.running == true && self?.status.lidClosed == true
+            }
+        } else if manager.state.savedDisplayBrightness != nil {
+            await manager.retryLidDisplayRestore { [weak self] in
+                self?.running == true && self?.status.lidClosed == false
+            }
+        }
     }
 
     /// A reading taken while the lid is closed is the darkened value, never

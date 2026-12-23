@@ -84,3 +84,31 @@ enum EyeMoonGeometry {
         return path
     }
 }
+
+/// Noctal's two elements share the same 24-point grid on both platforms.
+enum NoctalMark {
+    static func moon(_ rect: CGRect) -> CGPath {
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: 11.4, y: 1.8))
+        p.addCurve(to: CGPoint(x: 21.8, y: 14.6), control1: CGPoint(x: 6.9, y: 9.3), control2: CGPoint(x: 14.2, y: 17.8))
+        p.addQuadCurve(to: CGPoint(x: 22.3, y: 15.2), control: CGPoint(x: 22.6, y: 14.3))
+        p.addCurve(to: CGPoint(x: 2, y: 12), control1: CGPoint(x: 18.7, y: 26.5), control2: CGPoint(x: 2, y: 23.8))
+        p.addCurve(to: CGPoint(x: 11, y: 1.2), control1: CGPoint(x: 2, y: 6.6), control2: CGPoint(x: 6, y: 2))
+        p.addQuadCurve(to: CGPoint(x: 11.4, y: 1.8), control: CGPoint(x: 11.9, y: 1))
+        p.closeSubpath()
+        var t = EyeMoonGeometry.gridTransform(in: rect)
+        return p.copy(using: &t)!
+    }
+
+    static func star(_ rect: CGRect) -> CGPath {
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: 17.9, y: 0.6))
+        p.addQuadCurve(to: CGPoint(x: 23.4, y: 6.7), control: CGPoint(x: 18.7, y: 6))
+        p.addQuadCurve(to: CGPoint(x: 17.9, y: 12.8), control: CGPoint(x: 18.7, y: 7.5))
+        p.addQuadCurve(to: CGPoint(x: 12.4, y: 6.7), control: CGPoint(x: 17, y: 7.5))
+        p.addQuadCurve(to: CGPoint(x: 17.9, y: 0.6), control: CGPoint(x: 17, y: 6))
+        p.closeSubpath()
+        var t = EyeMoonGeometry.gridTransform(in: rect)
+        return p.copy(using: &t)!
+    }
+}

@@ -149,6 +149,21 @@ final class ReconcileLidGatingTests: XCTestCase {
         XCTAssertEqual(m.countdownText, "")
     }
 
+    func testNewSessionCountdownRunsAfterPreviousSessionEndedWithLidClosed() async throws {
+        let m = h.makeManager()
+        await m.start(duration: 3600)
+        m.pauseCountdown()
+        await m.end(reason: .timer)
+
+        // The lid observer stops at session end, so reopening while idle
+        // never calls resumeCountdown() for the previous session.
+        await m.start(duration: 1800)
+
+        XCTAssertTrue(m.countdownTimerArmed)
+        XCTAssertEqual(m.countdownText, "30:00")
+        await m.end(reason: .user)
+    }
+
     func testLidOpenDuringAnActiveSessionRearmsTheCountdown() async throws {
         let m = h.makeManager()
         await m.start(duration: 3600)

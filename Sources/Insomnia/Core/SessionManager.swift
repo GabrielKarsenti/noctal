@@ -3,6 +3,9 @@ import Observation
 
 enum EndReason: String, Sendable {
     case timer
+    case codexLimit
+    case phoneRule
+    case agentsFinished
     case user
     case quit
     case batteryFloor
@@ -118,6 +121,23 @@ final class SessionManager {
     /// nil in tests. Started after a session starts, stopped when it ends.
     @ObservationIgnored var services: AppServices?
 
+    @ObservationIgnored private var leaseTimer: Timer?
+    @ObservationIgnored private var agentsIdleSince: Date?
+    @ObservationIgnored private var lastIdleSample: Date?
+    @ObservationIgnored private var checkingUsage = false
+    @ObservationIgnored private var checkingPhoneRule = false
+    private(set) var savedPhonePolicy: StopPolicy?
+    private(set) var phoneRuleReadable = true
+
+    private func validate(_ policy: StopPolicy, keeping deadline: Date? = nil) -> Bool {
+        guard policy.valid else { return false }
+        let now = clock()
+        guard let end = deadline ?? policy.timing?.deadline(from: now) else { return true }
+        let duration = end.timeIntervalSince(now)
+        return duration > 0 && duration <= config.maxDuration
+    }
+
+    private(set) var agentGateText: String?
     @ObservationIgnored private var deadlineTimer: Timer?
     @ObservationIgnored private var countdownTimer: Timer?
     @ObservationIgnored private var retryTimer: Timer?
@@ -173,6 +193,13 @@ final class SessionManager {
         self.reassertDelay = reassertDelay
 
         try? paths.createDirectories()
+        do {
+            let saved = try store.read(StopPolicy.self, from: paths.phoneRuleFile)
+            phoneRuleReadable = saved?.valid != false
+            savedPhonePolicy = saved?.valid == true ? saved : nil
+        } catch {
+            phoneRuleReadable = false
+        }
         var loadedState: RuntimeState?
         var loadError: String?
         do {
@@ -272,7 +299,7 @@ final class SessionManager {
     }
 
     private static func unreadableJournalMessage(_ error: Error) -> String {
-        "\(error.localizedDescription). Insomnia has changed nothing and will not start, extend or end sessions until the file is fixed or moved by hand; it is the only record of what a previous run changed."
+        "\(error.localizedDescription). Noctal has changed nothing and will not start, extend or end sessions until the file is fixed or moved by hand; it is the only record of what a previous run changed."
     }
 
     /// Lid actions run their journal writes and signals as one transaction
@@ -282,6 +309,18 @@ final class SessionManager {
     func runExclusive(_ what: String, _ op: @escaping @MainActor @Sendable () async -> Void) async -> Bool {
         if case .success = await exclusive(what, op) { return true }
         return false
+    }
+
+    func setKeepDisplayAwake(_ enabled: Bool) {
+        var updated = config
+        updated.keepDisplayAwake = enabled
+        do {
+            try store.saveConfig(updated)
+            config = updated
+            lastError = services?.syncDisplayWake()
+        } catch {
+            fail("Could not save display preference: \(error.localizedDescription)")
+        }
     }
 
     // MARK: Start / extend / end
@@ -295,7 +334,7 @@ final class SessionManager {
     /// setting may have been applied before the error or timeout), so it is
     /// undone from the journal like an end, and the journal keeps the entry
     /// until that undo is confirmed.
-    func start(duration: TimeInterval) async {
+    func start(duration: TimeInterval, indefinite: Bool = false, untilAgentsFinish: Bool = false, codexLimit: Int? = nil, phonePolicy: StopPolicy? = nil) async {
         guard !quitRequested else {
             Log.info("start ignored: quit requested")
             return
@@ -305,10 +344,12 @@ final class SessionManager {
             return
         }
         let ticket = endTicket
-        _ = await exclusive("start") { await self.performStart(duration: duration, ticket: ticket) }
+        _ = await exclusive("start") {
+            await self.performStart(duration: duration, indefinite: indefinite, untilAgentsFinish: untilAgentsFinish, codexLimit: codexLimit, phonePolicy: phonePolicy, ticket: ticket)
+        }
     }
 
-    private func performStart(duration: TimeInterval, ticket: Int) async {
+    private func performStart(duration: TimeInterval, indefinite: Bool, untilAgentsFinish: Bool, codexLimit: Int?, phonePolicy: StopPolicy?, ticket: Int) async {
         guard session == nil else {
             Log.info("start ignored: session already active")
             return
@@ -318,7 +359,19 @@ final class SessionManager {
             return
         }
         let now = clock()
-        let new = SessionMath.newSession(now: now, duration: duration, maxDuration: config.maxDuration)
+        var new = SessionMath.newSession(now: now, duration: duration, maxDuration: config.maxDuration)
+        new.codexLimit = codexLimit
+        new.indefinite = codexLimit == nil && indefinite && !untilAgentsFinish ? true : nil
+        new.untilAgentsFinish = untilAgentsFinish ? true : nil
+        if new.renewsLease { new.endsAt = now.addingTimeInterval(300) }
+        new.ruleRevision = UUID()
+        if let phonePolicy {
+            guard self.savedPhonePolicy == phonePolicy, validate(phonePolicy) else {
+                fail("The saved keep-awake rule needs a valid future deadline.")
+                return
+            }
+            new.apply(phonePolicy, at: now)
+        }
         // What was on disk before this attempt, read under the lock. A
         // rollback puts exactly this back: an entry an earlier failed restore
         // left behind is evidence, not something this start may clear.
@@ -373,6 +426,108 @@ final class SessionManager {
         // PR3: schedule "5 minutes left" notification.
     }
 
+    func keepAwakeUntilAgentsFinish() async {
+        if isActive {
+            await setDuration(nil, untilAgentsFinish: true)
+        } else {
+            await start(duration: 300, untilAgentsFinish: true)
+        }
+    }
+
+    /// Change the selected duration from now, or renew a recovery lease.
+    func setDuration(_ duration: TimeInterval?, renewing: Bool = false, untilAgentsFinish: Bool = false, codexLimit: Int? = nil) async {
+        guard pendingEnd == nil, !quitRequested, let original = session else { return }
+        let ticket = endTicket
+        _ = await exclusive("set duration") {
+            guard self.endTicket == ticket, self.session == original else { return }
+            if renewing && (!original.renewsLease || original.isExpired(at: self.clock())) { return }
+            var updated = original
+            if !renewing {
+                updated.stopPolicy = nil
+                updated.stopAt = nil
+                updated.ruleRevision = UUID()
+                updated.codexLimit = codexLimit
+                updated.indefinite = codexLimit == nil && duration == nil && !untilAgentsFinish ? true : nil
+                updated.untilAgentsFinish = untilAgentsFinish ? true : nil
+            }
+            updated.endsAt = self.clock().addingTimeInterval(duration.map {
+                SessionMath.clamp($0, maxDuration: self.config.maxDuration)
+            } ?? 300)
+            if renewing && updated.stopPolicy != nil { updated.renew(at: self.clock()) }
+            do {
+                try await self.backstop.arm()
+                guard self.endTicket == ticket, self.session == original else { return }
+                try self.store.saveSession(updated)
+                self.session = updated
+                if !renewing { self.resetAgentGate() }
+                self.lastError = nil
+                await self.armDeadline(updated.endsAt)
+            } catch {
+                self.fail("Could not update duration: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func savePhonePolicy(_ policy: StopPolicy) async -> MonitorSnapshot.ControlRejection? {
+        guard phoneRuleReadable, pendingEnd == nil, !quitRequested else { return .failed }
+        let original = session
+        let ticket = endTicket
+        let result = await exclusive("save iPhone rule") { () -> MonitorSnapshot.ControlRejection? in
+            guard self.endTicket == ticket, self.session == original else { return .changed }
+            let deadline = original?.stopPolicy?.timing == policy.timing ? original?.stopAt : nil
+            guard self.validate(policy, keeping: deadline) else { return .invalid }
+            do {
+                if var updated = original {
+                    try await self.backstop.arm()
+                    guard self.endTicket == ticket, self.session == original,
+                          !updated.isExpired(at: self.clock()) else { return .changed }
+                    guard self.validate(policy, keeping: deadline) else { return .invalid }
+                    updated.apply(policy, at: self.clock())
+                    let previous = self.savedPhonePolicy
+                    try self.store.write(policy, to: self.paths.phoneRuleFile)
+                    do {
+                        try self.store.saveSession(updated)
+                    } catch {
+                        // An unconfirmed edit must leave the old active rule intact.
+                        do {
+                            if let previous {
+                                try self.store.write(previous, to: self.paths.phoneRuleFile)
+                            } else {
+                                try self.store.remove(at: self.paths.phoneRuleFile)
+                            }
+                        } catch {
+                            self.phoneRuleReadable = false
+                            Log.error("Could not restore the saved iPhone rule")
+                        }
+                        throw error
+                    }
+                    self.savedPhonePolicy = policy
+                    self.session = updated
+                    self.resetAgentGate()
+                    await self.armDeadline(updated.endsAt)
+                } else {
+                    try self.store.write(policy, to: self.paths.phoneRuleFile)
+                    self.savedPhonePolicy = policy
+                }
+                self.lastError = nil
+                return nil
+            } catch {
+                self.fail("Could not save iPhone rule: \(error.localizedDescription)")
+                return .failed
+            }
+        }
+        switch result {
+        case .success(let rejection): return rejection
+        case .failure: return .failed
+        }
+    }
+
+    func startsWithSavedPhonePolicy() async -> Bool {
+        guard let policy = savedPhonePolicy, phoneRuleReadable, validate(policy) else { return false }
+        await start(duration: 300, phonePolicy: policy)
+        return session?.stopPolicy == policy
+    }
+
     func extend(by extra: TimeInterval) async {
         guard session != nil else { return }
         let ticket = endTicket
@@ -381,7 +536,12 @@ final class SessionManager {
 
     private func performExtend(by extra: TimeInterval, ticket: Int) async {
         guard let current = session, endTicket == ticket else { return }
-        let updated = SessionMath.extended(current, by: extra, now: clock(), maxDuration: config.maxDuration)
+        guard current.stopPolicy == nil else {
+            fail("Edit the time limit in the iPhone rule.")
+            return
+        }
+        var updated = SessionMath.extended(current, by: extra, now: clock(), maxDuration: config.maxDuration)
+        updated.ruleRevision = UUID()
         // The agent enforces whatever deadline is on disk; confirm it is
         // still loaded before moving that deadline out.
         do {
@@ -432,7 +592,7 @@ final class SessionManager {
         case .locked:
             notifier.post(
                 title: Self.notEndedTitle,
-                body: "The recovery lock is held by another process, so nothing was changed. The session is still active; Insomnia retries in \(Int(recoveryRetryDelay)) s."
+                body: "The recovery lock is held by another process, so nothing was changed. The session is still active; Noctal retries in \(Int(recoveryRetryDelay)) s."
             )
             scheduleEndRetry(reason)
         case .incomplete(agentArmed: false), .sessionRetained:
@@ -483,13 +643,13 @@ final class SessionManager {
                 let journalNote = state.isDirty ? " Some changes are also still journaled." : ""
                 notifier.post(
                     title: Self.incompleteTitle,
-                    body: "session.json could not be removed (\(deletionError)); a relaunch would hold sleep again for it.\(journalNote) Insomnia retries in \(Int(recoveryRetryDelay)) s; do not quit until it is removed."
+                    body: "session.json could not be removed (\(deletionError)); a relaunch would hold sleep again for it.\(journalNote) Noctal retries in \(Int(recoveryRetryDelay)) s; do not quit until it is removed."
                 )
                 scheduleEndRetry(reason)
                 return .sessionRetained
             }
             let detail = lastError ?? "some changes could not be undone"
-            let retry = armed ? "The recovery agent retries every minute." : "Insomnia retries in \(Int(recoveryRetryDelay)) s; do not quit until it is restored."
+            let retry = armed ? "The recovery agent retries every minute." : "Noctal retries in \(Int(recoveryRetryDelay)) s; do not quit until it is restored."
             notifier.post(title: Self.incompleteTitle, body: "\(detail). \(retry)")
             // Reconcile and a failed start reach here without `end()`; the
             // retry is scheduled here so they are covered too (rescheduling
@@ -617,6 +777,14 @@ final class SessionManager {
         _ = await exclusive("lid open") { self.undoLidActionsInJournal() }
     }
 
+    func retryLidDisplayRestore(whileOpen: @escaping @MainActor @Sendable () -> Bool) async {
+        await runExclusive("restore open display brightness") {
+            guard self.isActive, whileOpen(), !Task.isCancelled,
+                  self.state.savedDisplayBrightness != nil else { return }
+            self.scheduleReassert(display: self.restoreLidDisplayBrightness(), keyboard: nil)
+        }
+    }
+
     // MARK: Restore
 
     /// Undo every RuntimeState entry of the journal read under the current
@@ -680,7 +848,7 @@ final class SessionManager {
             }
             if !report.unverifiable.isEmpty {
                 let list = report.unverifiable.map(String.init).joined(separator: ", ")
-                fail("pid(s) \(list) are stopped but journaled without identity (a legacy entry from an older build, or a freeze interrupted before the kernel confirmed the stop), so Insomnia cannot prove it froze them and will not resume them. Check each one first, for example `ps -o pid,stat,lstart,command -p <pid>`, and only if it is a process you expected Insomnia to freeze run `kill -CONT <pid>`; the entry stays in the journal until resumed or gone")
+                fail("pid(s) \(list) are stopped but journaled without identity (a legacy entry from an older build, or a freeze interrupted before the kernel confirmed the stop), so Noctal cannot prove it froze them and will not resume them. Check each one first, for example `ps -o pid,stat,lstart,command -p <pid>`, and only if it is a process you expected Noctal to freeze run `kill -CONT <pid>`; the entry stays in the journal until resumed or gone")
             }
         } else if state.dockerFrozen {
             try? journal { $0.dockerFrozen = false }
@@ -710,28 +878,8 @@ final class SessionManager {
             display.wake()
         }
         // Read before the entries are cleared: the re-assert below needs them.
-        var restoredDisplay: Float?
+        let restoredDisplay = restoreLidDisplayBrightness()
         var restoredKeyboard: Float?
-        if let saved = state.savedDisplayBrightness {
-            do {
-                try display.setBrightness(saved)
-                Log.info("display restored (brightness \(saved))")
-                restoredDisplay = saved
-                // Written under our Low Power Mode: written again once the
-                // mode is off, since the mode's end rescales the panel.
-                let underLowPower = state.lowPowerSetByUs
-                do {
-                    try journal { s in
-                        s.savedDisplayBrightness = nil
-                        s.displayRestoredUnderLowPower = underLowPower ? saved : nil
-                    }
-                } catch {
-                    fail("display brightness restored but the journal entry could not be cleared: \(error.localizedDescription); it will be retried")
-                }
-            } catch {
-                fail("could not restore display brightness: \(error.localizedDescription)")
-            }
-        }
         if let saved = state.savedKeyboardBrightness {
             do {
                 try keyboard.setBrightness(saved)
@@ -750,6 +898,29 @@ final class SessionManager {
         // after the wake and can override the write above, so the same
         // values go out once more.
         scheduleReassert(display: restoredDisplay, keyboard: restoredKeyboard)
+    }
+
+    private func restoreLidDisplayBrightness() -> Float? {
+        guard let saved = state.savedDisplayBrightness else { return nil }
+        do {
+            try display.setBrightness(saved)
+            Log.info("display restored (brightness \(saved))")
+        } catch {
+            fail("could not restore display brightness: \(error.localizedDescription)")
+            return nil
+        }
+        // The panel is rescaled when Low Power Mode ends, so keep the
+        // restored value until then if Insomnia enabled the mode.
+        let underLowPower = state.lowPowerSetByUs
+        do {
+            try journal {
+                $0.savedDisplayBrightness = nil
+                $0.displayRestoredUnderLowPower = underLowPower ? saved : nil
+            }
+        } catch {
+            fail("display brightness restored but the journal entry could not be cleared: \(error.localizedDescription); it will be retried")
+        }
+        return saved
     }
 
     /// Insomnia's own Low Power Mode has just been switched off. A display
@@ -972,6 +1143,32 @@ final class SessionManager {
             countdownText = ""
             return
         }
+        if let policy = s.stopPolicy {
+            let rule = MacRule(enabled: true, remaining: nil, requiresIdle: false, leaseEnd: s.stopAt, policy: policy)
+            remainingText = rule.description
+            if let deadline = s.stopAt {
+                countdownText = SessionMath.formatCountdown(remaining: SessionMath.remaining(until: deadline, at: clock()),
+                    shape: CountdownShape(initialDuration: deadline.timeIntervalSince(s.startedAt)))
+            } else { countdownText = "∞" }
+            return
+        }
+        if let limit = s.codexLimit {
+            remainingText = s.waitsForAgents
+                ? "Sleep at \(100 - limit)% Codex left or when Codex and Claude finish"
+                : "Sleep at \(100 - limit)% Codex left"
+            countdownText = "\(100 - limit)%"
+            return
+        }
+        if s.waitsForAgents {
+            remainingText = "Until Codex and Claude finish"
+            countdownText = "∞"
+            return
+        }
+        if s.isIndefinite {
+            remainingText = "Indefinite"
+            countdownText = "∞"
+            return
+        }
         let remaining = s.remaining(at: clock())
         let minute = SessionMath.formatRemaining(remaining)
         if remainingText != minute { remainingText = minute }
@@ -1006,6 +1203,34 @@ final class SessionManager {
     private func armDeadline(_ endsAt: Date) async {
         deadlineTimer?.invalidate()
         scheduledDeadline = endsAt
+        leaseTimer?.invalidate()
+        leaseTimer = nil
+        if session?.stopPolicy?.monitorsAgents == true {
+            let poll = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.pollPhoneRule() }
+            }
+            poll.tolerance = 1
+            RunLoop.main.add(poll, forMode: .common)
+            leaseTimer = poll
+        } else if session?.codexLimit != nil {
+            let poll = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.pollCodexUsage() }
+            }
+            RunLoop.main.add(poll, forMode: .common)
+            leaseTimer = poll
+        } else if session?.waitsForAgents == true {
+            let poll = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.pollAgentActivity() }
+            }
+            RunLoop.main.add(poll, forMode: .common)
+            leaseTimer = poll
+        } else if session?.isIndefinite == true {
+            let renewal = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.setDuration(nil, renewing: true) }
+            }
+            RunLoop.main.add(renewal, forMode: .common)
+            leaseTimer = renewal
+        }
         // One timer at the deadline. Fire dates in the past fire immediately.
         let timer = Timer(fire: endsAt, interval: 0, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -1019,6 +1244,144 @@ final class SessionManager {
 
         refreshCountdown()
         if !countdownPaused { armCountdownTimer() }
+    }
+
+    func pollPhoneRule(
+        read: @MainActor (StopPolicy) async -> MonitorSnapshot = { policy in
+            await MacMonitor.shared.read(rule: .init(enabled: true, remaining: nil, requiresIdle: false,
+                leaseEnd: nil, policy: policy), includeTitles: false)
+        }
+    ) async {
+        guard !checkingPhoneRule, let original = session, let policy = original.stopPolicy,
+              policy.monitorsAgents, pendingEnd == nil, !quitRequested else { return }
+        checkingPhoneRule = true
+        defer { checkingPhoneRule = false }
+        let report = await read(policy)
+        let now = clock()
+        guard session == original, pendingEnd == nil, !quitRequested, !original.isExpired(at: now) else { return }
+        let usageHit = policy.codex?.reached(in: report.codex, at: now) == true
+                    || policy.claude?.reached(in: report.claude, at: now) == true
+        var idleHit = false
+        if let delay = policy.idleSeconds {
+            if let observed = report.activityMeasured, (0...15).contains(now.timeIntervalSince(observed)),
+               report.idle == .idle {
+                if let last = lastIdleSample, !(0...24).contains(observed.timeIntervalSince(last)) { resetAgentGate() }
+                lastIdleSample = observed
+                if agentsIdleSince == nil { agentsIdleSince = observed }
+                if let since = agentsIdleSince { idleHit = observed.timeIntervalSince(since) >= Double(delay) }
+            } else {
+                resetAgentGate()
+            }
+        }
+        if usageHit || idleHit {
+            await end(reason: .phoneRule)
+        } else if original.remaining(at: now) <= 240,
+                  original.stopAt.map({ $0 > original.endsAt }) ?? true {
+            await setDuration(nil, renewing: true)
+        }
+    }
+
+    private(set) var weeklyUsage: Double?
+
+    func sleepAtCodexRemaining(_ remaining: Int, orAgentsIdle: Bool = false) async {
+        guard (0...99).contains(remaining) else { return }
+        await sleepAtCodexUsage(100 - remaining, orAgentsIdle: orAgentsIdle)
+    }
+
+    func sleepAtCodexUsage(_ limit: Int, orAgentsIdle: Bool = false) async {
+        guard (1...100).contains(limit) else { return }
+        if isActive {
+            await setDuration(nil, untilAgentsFinish: orAgentsIdle, codexLimit: limit)
+        } else {
+            await start(duration: 300, untilAgentsFinish: orAgentsIdle, codexLimit: limit)
+        }
+    }
+
+    private func resetAgentGate() {
+        agentsIdleSince = nil
+        lastIdleSample = nil
+        agentGateText = nil
+    }
+
+    func pollCodexUsage(
+        read: @MainActor () async -> Double? = CodexUsage.currentUsedPercent,
+        checking activity: @MainActor () async -> Bool = { await AgentActivity.isBusy() },
+        sleep: @MainActor () async throws -> Void = {
+            let result = try await CancellableCommand().run("/usr/bin/pmset", ["sleepnow"], timeout: 15)
+            if !result.succeeded { throw NSError(domain: "pmset", code: Int(result.status)) }
+        }
+    ) async {
+        guard !checkingUsage, let original = session, let limit = original.codexLimit,
+              pendingEnd == nil, !quitRequested else { return }
+        checkingUsage = true
+        defer { checkingUsage = false }
+        let usage = await read()
+        guard session == original, pendingEnd == nil, !quitRequested else { return }
+        if weeklyUsage != usage {
+            weeklyUsage = usage
+            Log.info("Weekly Codex remaining \(usage.map { String(100 - $0) } ?? "unknown")%, sleep at \(100 - limit)% left")
+        }
+        let hitLimit = usage.map { (Double(limit)...100).contains($0) } ?? false
+        var confirmedIdle = false
+        if original.waitsForAgents && !hitLimit {
+            let busy = await activity()
+            guard session == original, pendingEnd == nil, !quitRequested else { return }
+            let now = clock()
+            if busy {
+                resetAgentGate()
+                agentGateText = "Waiting for both apps to finish or \(100 - limit)% left"
+            } else {
+                if let last = lastIdleSample, !(0...24).contains(now.timeIntervalSince(last)) {
+                    resetAgentGate()
+                }
+                lastIdleSample = now
+                let start = agentsIdleSince ?? now
+                agentsIdleSince = start
+                confirmedIdle = now.timeIntervalSince(start) >= 30
+                agentGateText = confirmedIdle ? "Both apps finished" : "Confirming 30 seconds idle"
+            }
+        }
+        if hitLimit || confirmedIdle {
+            let ticket = endTicket + 1
+            guard case .restored = await end(reason: hitLimit ? .codexLimit : .agentsFinished),
+                  endTicket == ticket, session == nil, !quitRequested else { return }
+            if original.waitsForAgents {
+                let current = await read()
+                var verified = current.map { (Double(limit)...100).contains($0) } ?? false
+                if !verified && confirmedIdle { verified = !(await activity()) }
+                guard endTicket == ticket, session == nil, !quitRequested else { return }
+                guard verified else {
+                    Log.info("Sleep canceled during cleanup. Rechecking usage and activity.")
+                    await start(duration: 300, untilAgentsFinish: true, codexLimit: limit)
+                    return
+                }
+                Log.info(hitLimit ? "Codex limit reached" : "Both agents idle for 30 seconds")
+            }
+            do { try await sleep() }
+            catch { fail("Could not put Mac to sleep: \(error.localizedDescription)") }
+        } else if original.remaining(at: clock()) <= 240 {
+            await setDuration(nil, renewing: true)
+        }
+    }
+
+    func pollAgentActivity(checking activity: @Sendable () async -> Bool = AgentActivity.isBusy) async {
+        guard let original = session, original.waitsForAgents, original.codexLimit == nil, pendingEnd == nil else { return }
+        let busy = await activity()
+        guard session == original, pendingEnd == nil else { return }
+        let now = clock()
+        if busy {
+            agentsIdleSince = nil
+        } else if let since = agentsIdleSince {
+            if now.timeIntervalSince(since) >= 30 {
+                await end(reason: .agentsFinished)
+                return
+            }
+        } else {
+            agentsIdleSince = now
+        }
+        if original.remaining(at: now) <= 240 {
+            await setDuration(nil, renewing: true)
+        }
     }
 
     /// 1 Hz redraw aligned to whole wall-clock seconds so the digits change
@@ -1042,6 +1405,10 @@ final class SessionManager {
     }
 
     private func stopTimers() {
+        countdownPaused = false
+        resetAgentGate()
+        leaseTimer?.invalidate()
+        leaseTimer = nil
         deadlineTimer?.invalidate()
         deadlineTimer = nil
         countdownTimer?.invalidate()
@@ -1077,13 +1444,16 @@ final class SessionManager {
     private func endBody(_ reason: EndReason) -> String {
         switch reason {
         case .timer: "Time is up. Sleep is back to normal."
+        case .phoneRule: "A selected keep-awake condition was met. Sleep is back to normal."
+        case .codexLimit: "Codex reached the remaining weekly allowance you set."
+        case .agentsFinished: "Codex and Claude are idle. Sleep is back to normal."
         case .user: "Ended by you. Sleep is back to normal."
-        case .quit: "Insomnia quit. Sleep is back to normal."
+        case .quit: "Noctal quit. Sleep is back to normal."
         case .batteryFloor: "Battery fell below \(config.endFloor)%. Sleep is back to normal."
         case .thermalCritical: "Thermal state is critical. Sleep is back to normal."
         case .backstop: "A previous session left changes behind; everything has been undone."
-        case .recoveryUnavailable: "Insomnia could not arm its recovery agent for the session found on disk, so it ended the session. Sleep is back to normal."
-        case .startFailed: "Insomnia could not disable sleep, so no session was started. Sleep is back to normal."
+        case .recoveryUnavailable: "Noctal could not arm its recovery agent for the session found on disk, so it ended the session. Sleep is back to normal."
+        case .startFailed: "Noctal could not disable sleep, so no session was started. Sleep is back to normal."
         }
     }
 }

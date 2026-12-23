@@ -29,6 +29,9 @@ struct StatusRootView: View {
     private static let hiddenPillScale: CGFloat = 0.55
     /// Gap between the mark and the slots, and between the slots.
     private static let slotSpacing: CGFloat = 7
+    /// Fixed origin of the hourly moon phase refresh, so a redraw of this
+    /// view never restarts the schedule.
+    private static let phaseClock = Date(timeIntervalSinceReferenceDate: 0)
     /// Each slot's laid-out width, for the distance a collapsing pill
     /// travels; a fixed slot's width never changes once measured.
     @State private var pillWidths: [DurationInput.Field: CGFloat] = [:]
@@ -43,10 +46,10 @@ struct StatusRootView: View {
     /// A pending start shows its projected countdown; a confirmed session its
     /// live one.
     private var showsCountdown: Bool { model.phase == .starting || showsRunningControls }
-    /// The eye opens the moment Enter starts a session, not when the manager
-    /// confirms it: the blink is the first thing that answers the keystroke.
-    /// A refused start closes it again with the pills coming back.
-    private var eyeOpen: Bool { isRunning || model.phase == .starting }
+    /// The moon becomes the sun the moment a session starts, not when the
+    /// manager confirms it, so the click is answered at once. A refused start
+    /// turns it back.
+    private var holdingAwake: Bool { isRunning || model.phase == .starting }
 
     private var countdownText: String {
         Self.countdownText(pending: model.pendingCountdown, live: manager.countdownText, phase: model.phase)
@@ -63,50 +66,28 @@ struct StatusRootView: View {
         return phase == .starting ? MenuBarModel.startingText : ""
     }
 
+    /// The menu bar stays icon-only in every session state. All controls
+    /// and remaining time are presented in the dropdown.
     var body: some View {
-        HStack(spacing: Self.slotSpacing) {
-            icon
-            // What comes and goes with the layout carries its own animation
-            // on its transition (`Motion.countdownTransition` and friends):
-            // the branch switches outside any animation, and an
-            // `.animation(_:value:)` on this container did not reach it.
-            if model.slotsPresent {
-                pills
-                if let error = model.startError {
-                    startError(error)
-                        .opacity(model.startErrorShown ? 1 : 0)
-                        .animation(Motion.base(reduceMotion: reduceMotion), value: model.startErrorShown)
-                }
-            } else if showsCountdown {
-                countdown
-                if showsRunningControls {
-                    HoldToEndButton(reduceMotion: reduceMotion, action: onHoldEnd)
-                        .transition(Motion.ringTransition(reduceMotion: reduceMotion))
-                }
+        icon
+            .padding(.horizontal, 6)
+            .frame(height: NSStatusBar.system.thickness)
+            .fixedSize()
+            .contentShape(Rectangle())
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                onWidthChange(width)
             }
-        }
-        .padding(.leading, 6)
-        // Never animated: `slotsPresent` can land in the same transaction as
-        // a `withAnimation` (a refused start reopens the pills in one turn),
-        // and an interpolated inset would report a width per frame.
-        .animation(nil) { $0.padding(.trailing, model.slotsPresent ? 8 : 6) }
-        .frame(height: NSStatusBar.system.thickness)
-        .fixedSize()
-        .contentShape(Rectangle())
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            onWidthChange(width)
-        }
-        // The host is kept as wide as the widest content it has held, so the
-        // content must sit at its leading edge rather than centred in it.
-        .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// A closed eye while idle; it opens while sleep is held, so the app
-    /// visibly does something even when Low Power Mode is not showing.
     private var icon: some View {
-        EyeMarkView(isRunning: eyeOpen, reduceMotion: reduceMotion)
+        TimelineView(.periodic(from: Self.phaseClock, by: 3600)) { timeline in
+            MoonMark(phase: MoonPhase(date: timeline.date), awake: holdingAwake, reduceMotion: reduceMotion)
+                .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.6), value: holdingAwake)
+        }
+            .accessibilityValue(holdingAwake ? "Keeping awake" : "Off")
             .frame(width: 20, height: 20)
             .contentShape(Rectangle())
             .phaseAnimator([CGFloat(1), reduceMotion ? 1 : 0.86, 1], trigger: model.iconBounce) { content, scale in
@@ -115,7 +96,7 @@ struct StatusRootView: View {
                 Motion.snappy(reduceMotion: reduceMotion)
             }
             .onTapGesture(perform: onTapIcon)
-            .accessibilityLabel("Insomnia")
+            .accessibilityLabel("Noctal")
     }
 
     /// All three slots are in the layout whenever they are present;

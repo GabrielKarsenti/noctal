@@ -29,6 +29,7 @@ final class StatusItemController: NSObject {
     private var hostingView: StatusHostingView?
     private var widthWriter: StatusWidthWriter?
 
+    private let dropdown = NSPopover()
     private var keyMonitor: Any?
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
@@ -95,9 +96,9 @@ final class StatusItemController: NSObject {
         let root = StatusRootView(
             model: model,
             manager: manager,
-            onTapIcon: { [weak self] in self?.iconTapped() },
+            onTapIcon: { [weak self] in self?.toggleDropdown() },
             onTapPill: { [weak self] field in self?.focus(field) },
-            onTapCountdown: { [weak self] in self?.customExtend() },
+            onTapCountdown: { [weak self] in self?.toggleDropdown() },
             onHoldEnd: { [weak self] in self?.holdToEnd() },
             onWidthChange: { [weak self] w in self?.widthChanged(w) }
         )
@@ -215,7 +216,7 @@ final class StatusItemController: NSObject {
     }
 
     private func managerChanged() {
-        reminder.sync(endsAt: manager.session?.endsAt)
+        reminder.sync(endsAt: manager.session?.renewsLease == true ? nil : manager.session?.endsAt)
         if let next = Self.phase(forActive: manager.isActive, phase: model.phase) {
             switch next {
             case .idle, .running:
@@ -260,6 +261,21 @@ final class StatusItemController: NSObject {
         default:
             nil
         }
+    }
+
+    func toggleDropdown() {
+        guard let button else { return }
+        if dropdown.isShown { dropdown.performClose(nil); return }
+        dropdown.behavior = .transient
+        dropdown.contentViewController = NSHostingController(rootView: SessionDropdownView(
+            manager: manager,
+            showSettings: { [weak self] in
+                self?.dropdown.performClose(nil)
+                self?.showSettings()
+            }
+        ))
+        dropdown.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        dropdown.contentViewController?.view.window?.makeKey()
     }
 
     // MARK: Clicks

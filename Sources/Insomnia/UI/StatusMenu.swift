@@ -24,7 +24,7 @@ enum StatusMenu {
     }
 
     static let settingsTitle = "Settings\u{2026}"
-    static let quitTitle = "Quit Insomnia"
+    static let quitTitle = "Quit Noctal"
 
     /// Disabled status lines, a separator, then Settings… and Quit. Empty
     /// lines are dropped, and the separator only appears when something

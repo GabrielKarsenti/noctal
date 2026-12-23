@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 /// Menu bar app. The status item is an `NSStatusItem` hosting SwiftUI, and
@@ -47,6 +48,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // No Dock icon even when run from `swift run` (the bundle has LSUIElement).
         NSApp.setActivationPolicy(.accessory)
         Log.info("launched")
+        // Run once when moving the signed app to its new URL. Respect a disabled login item.
+        if CommandLine.arguments.contains("--migrate-login"), manager.config.launchAtLogin {
+            let login = SMAppService.mainApp
+            do {
+                if login.status == .enabled { try login.unregister() }
+                if login.status == .notRegistered || login.status == .notFound {
+                    try login.register()
+                }
+                Log.info("Noctal login item enabled: " + String(login.status == .enabled))
+            } catch { Log.error("Noctal login migration: " + error.localizedDescription) }
+        }
         let settings = SettingsWindow { [manager, secrets, locationPermission] in
             AnyView(
                 SettingsView(
@@ -60,7 +72,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = StatusItemController(manager: manager, status: status) { [weak settings] in
             settings?.show()
         }
-        Task { await manager.reconcile() }
+        UsageDashboard.shared.attach(manager) { [weak self] in self?.statusItem?.toggleDropdown() }
+        Task {
+            await manager.reconcile()
+            MacLink.shared.connect(to: manager)
+            if CommandLine.arguments.contains("--pair-iphone") {
+                let link = MacLink.shared
+                link.show()
+                if link.pair == nil {
+                    link.includeTitles(false)
+                    link.enable()
+                } else {
+                    link.reveal(true)
+                }
+                Log.info(link.showCode ? "iPhone pairing code displayed" : "iPhone pairing unavailable")
+            }
+            if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--codex-left=") }),
+               let limit = Int(arg.dropFirst("--codex-left=".count)) {
+                let both = CommandLine.arguments.contains("--or-agents-idle")
+                if (0...99).contains(limit) {
+                    UserDefaults.standard.set(limit, forKey: "weeklyCodexRemaining")
+                    UserDefaults.standard.set(both, forKey: "sleepEarlyWhenBothIdle")
+                }
+                await manager.sleepAtCodexRemaining(limit, orAgentsIdle: both)
+                if (0...99).contains(limit) && manager.session?.codexLimit == 100 - limit && both && manager.session?.waitsForAgents == true {
+                    Log.info("Sleep rule armed: \(limit)% weekly Codex remaining OR Codex and Claude idle for 30 seconds")
+                }
+                await manager.pollCodexUsage()
+            } else if CommandLine.arguments.contains("--keep-awake-until-agents-finish") {
+                await manager.keepAwakeUntilAgentsFinish()
+            }
+        }
     }
 
     /// Quitting always ends the session (spec 1). Terminate is deferred until
@@ -70,6 +112,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// left the journal dirty with no agent to retry, or could not remove
     /// session.json, the app stays so its own retry can finish the job;
     /// quitting then would abandon a live session.
+    func applicationWillTerminate(_ notification: Notification) {
+        UsageDashboard.shared.shutdown()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        UsageDashboard.shared.showDashboard()
+        return true
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateCancel }
         terminating = true

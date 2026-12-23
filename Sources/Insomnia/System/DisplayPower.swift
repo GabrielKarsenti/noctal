@@ -133,7 +133,7 @@ final class DisplayServicesDimmer: DisplayDimming, @unchecked Sendable {
 
     func wake() {
         var id: IOPMAssertionID = 0
-        let kr = IOPMAssertionDeclareUserActivity("Insomnia lid open" as CFString, kIOPMUserActiveLocal, &id)
+        let kr = IOPMAssertionDeclareUserActivity("Noctal lid open" as CFString, kIOPMUserActiveLocal, &id)
         if kr != kIOReturnSuccess {
             Log.error("display wake failed: IOPMAssertionDeclareUserActivity returned \(kr)")
         }
@@ -179,7 +179,7 @@ final class DisplayServicesDimmer: DisplayDimming, @unchecked Sendable {
 
     private func changeableDisplay(_ symbols: Symbols) throws -> CGDirectDisplayID {
         let display = Self.builtInDisplayID()
-        guard symbols.canChange(display) else {
+        guard display != kCGNullDirectDisplay, CGDisplayIsBuiltin(display) != 0, symbols.canChange(display) else {
             throw DisplayPowerError(what: "display \(display) cannot change brightness")
         }
         return display

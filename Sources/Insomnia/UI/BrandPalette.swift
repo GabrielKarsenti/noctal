@@ -31,8 +31,12 @@ enum BrandPalette {
     static let charcoal = RGB(hex: 0x17191B)
     /// The mark on the app icon: a warm off-white.
     static let moonWhite = RGB(hex: 0xE6E3DD)
-    /// Active state: focus and hold rings. The menu bar mark itself stays monochrome.
+    /// Active state: focus and hold rings.
     static let violet = RGB(hex: 0xA6BBC3)
+    /// The menu bar sun while keeping awake: sunlight, and a deeper gold
+    /// that still reads on a light menu bar.
+    static let sun = RGB(hex: 0xFFC933)
+    static let sunOnLight = RGB(hex: 0xD98200)
 }
 
 #if canImport(SwiftUI)

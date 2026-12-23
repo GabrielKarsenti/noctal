@@ -685,6 +685,45 @@ final class LidActionsTests: XCTestCase {
         XCTAssertNil(m.lastError)
     }
 
+    func testKeepDisplayAwakeSkipsLidCloseSleepRequest() async {
+        let (m, actions) = await make()
+        m.config.keepDisplayAwake = true
+        await m.start(duration: 3600)
+
+        await actions.onClose()
+
+        XCTAssertEqual(h.display.sets, [0])
+        XCTAssertEqual(h.keyboard.sets, [0])
+        XCTAssertEqual(h.display.sleepRequests, 0)
+    }
+
+    func testAwakeDisplayStaysDarkAndRecoversBrightnessWithKeyboardDarkeningOff() async throws {
+        let (manager, actions) = await make()
+        manager.config.keepDisplayAwake = true
+        manager.config.darkenDisplayOnLidClose = false
+        await manager.start(duration: 3600)
+
+        await actions.onClose()
+        XCTAssertEqual(h.display.brightness, 0)
+        XCTAssertEqual(h.display.sleepRequests, 0)
+        XCTAssertTrue(h.keyboard.sets.isEmpty)
+
+        h.display.brightness = 0.2
+        await actions.maintainClosedDisplay { true }
+        XCTAssertEqual(h.display.brightness, 0)
+        XCTAssertEqual(try h.store.loadState()?.savedDisplayBrightness, 0.7)
+
+        h.display.throwOnSet = true
+        await actions.onOpen()
+        XCTAssertEqual(try h.store.loadState()?.savedDisplayBrightness, 0.7)
+        h.display.throwOnSet = false
+        await manager.retryLidDisplayRestore { true }
+        await actions.maintainClosedDisplay { false }
+        XCTAssertEqual(h.display.brightness, 0.7)
+        XCTAssertNil(try h.store.loadState()?.savedDisplayBrightness)
+        XCTAssertTrue(h.keyboard.sets.isEmpty)
+    }
+
     /// Darkening is the first step, before mute and every freeze.
     func testDarkeningRunsBeforeMuteAndFreezes() async throws {
         let (m, actions) = await make()

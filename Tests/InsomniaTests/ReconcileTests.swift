@@ -268,13 +268,17 @@ final class ReconcileTests: XCTestCase {
             clock: { Date() }
         )
         // Bypass clamping by writing a near-expired session and reconciling.
-        try real.store.saveSession(Session(startedAt: Date(), endsAt: Date().addingTimeInterval(1.5)))
+        try real.store.saveSession(Session(startedAt: Date(), endsAt: Date().addingTimeInterval(2.5)))
         await m.reconcile()
         XCTAssertTrue(m.isActive)
+        let initialCountdown = m.countdownText
         let deadline = Date().addingTimeInterval(8)
+        var countdownChanged = false
         while m.isActive && Date() < deadline {
+            countdownChanged = countdownChanged || m.countdownText != initialCountdown
             try await Task.sleep(for: .milliseconds(50))
         }
+        XCTAssertTrue(countdownChanged)
         XCTAssertFalse(m.isActive)
         XCTAssertNil(try real.store.loadSession())
         XCTAssertEqual(real.guardFake.calls.last, "disablesleep 0")
