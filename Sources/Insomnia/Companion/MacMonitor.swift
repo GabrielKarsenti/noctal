@@ -9,6 +9,8 @@ actor MacMonitor {
     private var memo: [URL:(Date,LocalMetrics.Activity)] = [:]
     private var transitions: [URL:(Date,Bool?)] = [:]
     private var desktopInfo: [URL:(Date,Desktop)] = [:]
+    /// Which chat each short tag stands for. Stays on this Mac.
+    private var chatIDs: [String:String] = [:]
     private let fm = FileManager.default
 
     init(home: URL = FileManager.default.homeDirectoryForCurrentUser) { self.home = home }
@@ -70,6 +72,7 @@ actor MacMonitor {
             if live && state == nil { observed = false }
             if !(state?.active ?? false) && now.timeIntervalSince(stamp) > 7 * 86_400 { continue }
             let id = LocalMetrics.tag(key,.codex)
+            chatIDs[id] = key
             let name = LocalMetrics.title(names[key], agent: .codex, id: id, show: show)
             let when = min(value.stamp ?? stamp, now)
             tasks.append(WorkItem(id: id, provider: .codex, title: name, state: state ?? .unknown,
@@ -155,6 +158,7 @@ actor MacMonitor {
                         metrics?.stamp].compactMap { $0 }.max() ?? now
             if !state.active && now.timeIntervalSince(date) > 7 * 86_400 { continue }
             let id = LocalMetrics.tag(key,.claude)
+            chatIDs[id] = key
             let name = LocalMetrics.title(live?.name ?? meta?.title, agent: .claude, id: id, show: show)
             work.append(WorkItem(id: id, provider: .claude, title: name, state: state, updated: min(date, now),
                 started: LocalMetrics.date(live?.promptedAt ?? live?.statusUpdatedAt),
@@ -174,6 +178,8 @@ actor MacMonitor {
         return AgentReport(provider: kind, windows: rates.sorted { $0.minutes > $1.minutes },
             jobs: Array((active + done).prefix(128)), observed: observed && active.count <= 128)
     }
+    func chatID(for tag: String) -> String? { chatIDs[tag] }
+
     static func claudeProcess(_ pid: Int32) -> Bool {
         guard pid > 0 else { return false }
         var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
@@ -199,6 +205,7 @@ actor MacMonitor {
         if memo.count > 128 { memo.removeAll() }
         if transitions.count > 64 { transitions.removeAll() }
         if desktopInfo.count > 100 { desktopInfo.removeAll() }
+        if chatIDs.count > 512 { chatIDs.removeAll() }
         let cx = codex(openFiles: logs, show: includeTitles, now: now)
         let cl = claude(show: includeTitles, now: now, verifyProcess: verifyProcess)
         return MonitorSnapshot(version: 1, captured: now, codex: cx, claude: cl,

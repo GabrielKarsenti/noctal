@@ -15,7 +15,7 @@ struct UsagePage: View {
             (provider == nil || $0.agent == provider) && $0.date >= now.addingTimeInterval(-Double(days) * 86_400)
         }.sorted { $0.date < $1.date }
         SkyPage(title: "Usage", awake: report.rule.keepsAwake, overcast: !(store.isSample || store.isLive(at: now)),
-                splits: false, refresh: { await store.refresh(force: true) }) {
+                splits: false, refresh: { await store.refreshUsage() }) {
             Picker("Period", selection: $days) {
                 Text("7 days").tag(7)
                 Text("24 hours").tag(1)

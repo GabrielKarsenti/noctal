@@ -39,13 +39,23 @@ function stateDB(){
  if(!candidates.length)throw new Error('No local Codex history database was found.');
  return new DatabaseSync(path.join(codexHome,candidates[0]),{readOnly:true});
 }
-async function scan(){
- const accountFile=path.join(root,'account.json');let account=null,accountError=null;
- const accountPromise=accountRequest([{key:'usage',method:'account/usage/read'},{key:'limits',method:'account/rateLimits/read',params:{excludeResetCreditDetails:true}}]).then(r=>{
+async function readAccount(request=accountRequest){
+ const accountFile=path.join(root,'account.json');
+ try{
+  const r=await request([{key:'usage',method:'account/usage/read'},{key:'limits',method:'account/rateLimits/read',params:{excludeResetCreditDetails:true}}]);
   if(r.usage?.error&&r.limits?.error)throw new Error('Account usage is unavailable. Sign in through ChatGPT and refresh.');
-  account={...r,updatedAt:Date.now()};fs.writeFileSync(accountFile,JSON.stringify(account),{mode:0o600});
- }).catch(e=>{accountError=e.message;try{account=JSON.parse(fs.readFileSync(accountFile,'utf8'))}catch{}});
- const claudeLimitsPromise=readClaudeLimits(root,process.env.NOCTAL_OFFLINE==="1" ? {signIn:()=>{throw new Error("Offline review · cached usage");}} : {});
+  const account={...r,updatedAt:Date.now()},temporary=`${accountFile}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary,JSON.stringify(account),{mode:0o600});fs.renameSync(temporary,accountFile);
+  return {account,accountError:null};
+ }catch(e){
+  let account=null;try{account=JSON.parse(fs.readFileSync(accountFile,'utf8'))}catch{}
+  return {account,accountError:e.message};
+ }
+}
+const readLimits=()=>readClaudeLimits(root,process.env.NOCTAL_OFFLINE==="1" ? {signIn:()=>{throw new Error("Offline review · cached usage");}} : {});
+async function scan(){
+ const accountPromise=readAccount();
+ const claudeLimitsPromise=readLimits();
  const db=stateDB(),cache=cacheDB();
  const rows=db.prepare("SELECT id,rollout_path,created_at,updated_at,COALESCE(NULLIF(name,''),NULLIF(title,''),'Untitled chat') AS title,model,tokens_used,archived,source,thread_source,agent_path,cwd FROM threads ORDER BY updated_at DESC").all();db.close();
  for(const row of rows){
@@ -66,7 +76,7 @@ async function scan(){
  let claude;
  try { claude = readClaude(cache); }
  catch (e) { claude = { sessions: [], history: null, errors: [], error: 'Claude usage could not be read: ' + e.message }; }
- cache.close();await accountPromise;
+ cache.close();const {account,accountError}=await accountPromise;
  let chatgpt;
  try { chatgpt = readChatGPT(root); }
  catch { chatgpt = { chats: [], error: 'The ChatGPT history index could not be read.' }; }
@@ -83,6 +93,10 @@ async function scan(){
 const command=process.argv[2]??'scan';
 if(command==='scan'){
  try{const result=await scan();process.stdout.write(JSON.stringify(result));}catch(e){process.stdout.write(JSON.stringify({error:e.message}));process.exitCode=1;}
+}else if(command==='limits'){
+ // Only the two plan limits, for an iPhone that was just opened. Reads no chats.
+ const [codex,claude]=await Promise.all([readAccount(),readLimits()]);
+ process.stdout.write(JSON.stringify({codex:!codex.accountError&&!codex.account?.limits?.error,claude:!claude.error}));
 }else if(command==='detail'){
  const id=process.argv[3];if(!/^[a-f0-9-]{20,50}$/i.test(id??''))throw new Error('Invalid chat identifier.');
  try{const result=await accountRequest([{key:'usage',method:'account/usage/read',params:{threadId:id}}]);process.stdout.write(JSON.stringify(result));}catch(e){process.stdout.write(JSON.stringify({error:e.message}));}
