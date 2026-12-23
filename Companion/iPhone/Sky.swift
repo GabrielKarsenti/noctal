@@ -24,6 +24,7 @@ struct SkyScene: View {
     @State private var sun: Double
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var type
+    @Environment(\.skyPanel) private var panel
 
     init(awake: Bool, phase: MoonPhase, bodySize: CGFloat, bodyCenter: CGFloat, overcast: Bool) {
         self.awake = awake
@@ -35,8 +36,9 @@ struct SkyScene: View {
     }
 
     var body: some View {
-        // Large text makes the sky taller, and the hidden one must stay below it.
-        let radius: CGFloat = type >= .xxLarge ? 640 : 290
+        // Large text and side panels make the sky taller, and the hidden one
+        // of the pair must stay below it.
+        let radius: CGFloat = panel != nil || type >= .xxLarge ? 900 : 290
         ZStack(alignment: .top) {
             SkyColor.nightTop
             SkyColor.dayTop.opacity(awake ? 1 : 0)
