@@ -159,6 +159,13 @@ else
   cd "$ROOT"
   "$SWIFT" build -c release
   BIN="$("$SWIFT" build -c release --show-bin-path)/Insomnia"
+  # Keep the Mac-only installer usable without the optional phone companion.
+  USAGE_HELPER=""
+  if [[ -f "$ROOT/Companion/Tools/ClaudeUsage.swift" ]]; then
+    USAGE_HELPER="$(dirname "$BIN")/insomnia-usage"
+    /usr/bin/xcrun swiftc -swift-version 6 -O -parse-as-library "$ROOT/Companion/Tools/ClaudeUsage.swift" -o "$USAGE_HELPER"
+    "$CODESIGN" --force --sign - "$USAGE_HELPER"
+  fi
   [[ -x "$BIN" ]] || { echo "binary not found at $BIN" >&2; exit 1; }
 fi
 
@@ -245,6 +252,10 @@ else
   rm -rf "$APP"
   mkdir -p "$APP/Contents/MacOS"
   cp "$BIN" "$APP/Contents/MacOS/Insomnia"
+  if [[ -n "$USAGE_HELPER" ]]; then
+    mkdir -p "$APP/Contents/Helpers"
+    cp "$USAGE_HELPER" "$APP/Contents/Helpers/insomnia-usage"
+  fi
   cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
   mkdir -p "$APP/Contents/Resources"
   cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
