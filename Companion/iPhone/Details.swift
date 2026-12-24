@@ -47,7 +47,7 @@ struct PlanView: View {
         let policy = agent == .codex ? snapshot.rule.selectedPolicy.codex : snapshot.rule.selectedPolicy.claude
         DetailPage(name: agent.rawValue, awake: snapshot.rule.keepsAwake) {
             if !store.isSample {
-                Button("Refresh usage", systemImage: "arrow.clockwise") { Task { await store.refresh(force: true) } }
+                Button("Refresh usage", systemImage: "arrow.clockwise") { Task { await store.refreshUsage() } }
                     .disabled(store.sending || store.busy)
             }
         } content: {
@@ -93,11 +93,11 @@ private struct WindowReading: View {
                 .accessibilityElement(children: .combine)
                 Level(remaining: window.remaining, tint: agent.tint, stop: stop, height: 16)
             }
-            if let stop { Fact("Stop rule", "\(stop)% left") }
+            if let stop { Fact("Turns off at", "\(stop)% left") }
             if let reset = window.resets { Fact("Resets", Copy.soon(reset, now: now)) }
             Fact("Read", Copy.age(window.measured, now: now), accent: old ? .caution : .ink)
             Fact("Source", window.source.caption)
-            if old { Caption("This reading is more than 15 minutes old, so the stop rule won’t use it.") }
+            if old { Caption("This reading is more than 15 minutes old, so Noctal won’t turn off because of it.") }
         }
     }
 }
@@ -120,6 +120,7 @@ struct JobView: View {
                 }
                 Text(job.title).font(.largeTitle.weight(.bold)).tracking(-0.8).fixedSize(horizontal: false, vertical: true)
             }
+            ChatSummarySection(store: store, chat: job.id, tint: job.provider.tint, updated: job.updated, live: live, now: now)
             VStack(alignment: .leading, spacing: 14) {
                 if let start = job.started, start <= job.updated {
                     if job.state.active && live {
@@ -140,7 +141,7 @@ struct JobView: View {
                     ? "Codex reports a running token total for this chat. Plan limits can change at a different rate."
                     : "Claude Code counts input, cache reads, cache creation and output once per message. Large chats may show only the recent portion of the log.")
             }
-            Label("Open the chat on your Mac to read or reply.", systemImage: "laptopcomputer")
+            Label("The whole chat stays on your Mac.", systemImage: "laptopcomputer")
                 .font(.subheadline).foregroundStyle(Color.mist)
         }
     }
@@ -157,14 +158,14 @@ struct RuleView: View {
         let live = store.isSample || store.isLive(at: now)
         let policy = rule.selectedPolicy
         let conditions = Copy.conditions(rule, now: now)
-        DetailPage(name: "Stop rule", awake: rule.keepsAwake) {
+        DetailPage(name: "Stop when", awake: rule.keepsAwake) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(conditions.map { "Stay awake until \($0)." } ?? "Stay awake until you turn Noctal off.")
                     .font(.title.weight(.bold)).tracking(-0.6).fixedSize(horizontal: false, vertical: true)
                 if !live {
                     Caption("From your Mac’s update at \(Copy.soon(value.captured, now: now)).")
                 } else if policy.timing != nil || policy.monitorsAgents {
-                    Caption(rule.policy == nil ? "Your Mac goes to sleep when the first of these happens."
+                    Caption(policy.thenSleep == true ? "Your Mac goes to sleep when the first of these happens."
                         : "The first of these to happen ends it. Your Mac’s own sleep settings take over from there.")
                 }
             }
@@ -179,7 +180,7 @@ struct RuleView: View {
                 }
             }
             VStack(alignment: .leading, spacing: 12) {
-                Button("Edit stop rule") { editing = true }
+                Button("Change") { editing = true }
                     .buttonStyle(BigAction()).disabled(rule.power == nil || !live)
                 if rule.power == nil {
                     Caption("Update Noctal on your Mac to edit its rule from this iPhone.")
@@ -244,7 +245,7 @@ private struct LimitCondition: View {
     var body: some View {
         let window = report.windows.first { $0.minutes == limit.window }
         Condition(symbol: "gauge.with.dots.needle.33percent", tint: agent.tint,
-                  title: "\(agent.rawValue) drops to \(limit.remaining)%", detail: detail(window)) {
+                  title: "\(agent.rawValue) has \(limit.remaining)% left", detail: detail(window)) {
             Level(remaining: window?.remaining, tint: agent.tint, stop: limit.remaining, height: 10)
         }
     }
@@ -252,7 +253,7 @@ private struct LimitCondition: View {
         let period = limit.window == 300 ? "the 5-hour limit" : "the week"
         guard let window else { return "No reading for \(period) yet" }
         let left = "\(window.remainingText) of \(period) left"
-        if window.source == .example || window.isActionable(at: now) { return left }
+        if window.source == .example || window.backsRule == true || window.isActionable(at: now) { return left }
         return window.isOld(at: now) ? "\(left), read \(Copy.age(window.measured, now: now).lowercased())" : "\(left), for display only"
     }
 }
@@ -262,7 +263,7 @@ private struct IdleCondition: View {
     let running: Int
     let idle: MonitorSnapshot.IdleObservation?
     var body: some View {
-        Condition(symbol: "zzz", tint: .ink, title: "Codex and Claude idle for \(delay) seconds", detail: detail) {}
+        Condition(symbol: "zzz", tint: .ink, title: "Claude and Codex finish", detail: detail) {}
     }
     private var detail: String {
         switch idle {

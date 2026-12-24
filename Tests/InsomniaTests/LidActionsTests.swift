@@ -36,6 +36,7 @@ final class LidActionsTests: XCTestCase {
     ) async -> (SessionManager, LidActions) {
         let m = h.makeManager(reassertDelay: reassertDelay)
         m.config.muteOnLidClose = mute
+        m.config.dockerRule = true
         m.config.freezeList = ["com.tinyspeck.slackmacgap"]
         let docker = DockerRule(freezer: freezer, probe: dockerIdle)
         let actions = LidActions(manager: m, freezer: freezer, docker: docker, audio: h.audio, display: h.display, keyboard: h.keyboard, sampler: sampler)
