@@ -71,4 +71,36 @@ final class IndefiniteSessionTests: XCTestCase {
         XCTAssertFalse(h.guardFake.sleepDisabled)
     }
 
+    func testKeepAwakeIndefinitelyClearsEveryRuleNowAndForThePhone() async throws {
+        let h = Harness()
+        defer { h.home.destroy() }
+        let name = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        let m = h.makeManager()
+        let controls = PhoneControls(manager: m, defaults: prefs)
+        XCTAssertFalse(controls.rule.selectedPolicy.isIndefinite, "the original rule applies until it is cleared")
+        await m.keepAwakeIndefinitely()
+        XCTAssertTrue(h.guardFake.sleepDisabled)
+        XCTAssertEqual(m.session?.stopPolicy, StopPolicy())
+        XCTAssertNil(m.session?.stopAt)
+        XCTAssertEqual(controls.rule.power, .on)
+        XCTAssertTrue(controls.rule.selectedPolicy.isIndefinite)
+
+        // Off and on again from the phone keeps it that way.
+        try await controls.apply(PhoneRequest(control: .turnOff, rule: controls.rule))
+        XCTAssertFalse(h.guardFake.sleepDisabled)
+        try await controls.apply(PhoneRequest(control: .turnOn, rule: controls.rule))
+        XCTAssertEqual(m.session?.stopPolicy, StopPolicy())
+        _ = await m.end(reason: .user)
+
+        // It also replaces the rule of a session that is already running.
+        await m.sleepAtCodexRemaining(25, orAgentsIdle: true)
+        await m.keepAwakeIndefinitely()
+        XCTAssertNil(m.session?.codexLimit)
+        XCTAssertFalse(m.session?.waitsForAgents == true)
+        XCTAssertTrue(controls.rule.selectedPolicy.isIndefinite)
+        _ = await m.end(reason: .user)
+    }
+
 }
