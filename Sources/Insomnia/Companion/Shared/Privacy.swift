@@ -8,6 +8,10 @@ struct PhonePair: Sendable {
     static let service = "_insomnia-feed._tcp"
     static let fileName = "Mac.insomnia"
     static let maxSize = 384 * 1024
+    /// Where a trusted Mac leaves the pairing inside the phone app's own container.
+    /// Caches stay out of backups. The phone deletes the file once it has read it.
+    static let handoffName = "pairing.handoff"
+    static let handoffPath = "Library/Caches/" + handoffName
     static func random() -> PhonePair {
         SymmetricKey(size: .bits256).withUnsafeBytes { PhonePair(bytes: Data($0)) }
     }
@@ -25,7 +29,7 @@ struct PhonePair: Sendable {
     var identifier: String { SHA256.hash(data: bytes).prefix(8).map { String(format: "%02x", $0) }.joined() }
     var shortID: String { identifier.prefix(6).uppercased() }
     var serviceName: String { "Insomnia-" + identifier }
-    private func key(_ purpose: String) -> SymmetricKey {
+    func key(_ purpose: String) -> SymmetricKey {
         HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: bytes),
             salt: Data("Insomnia v1".utf8), info: Data(purpose.utf8), outputByteCount: 32)
     }
@@ -148,7 +152,8 @@ enum SnapshotFolder {
 // Older clients retain read access. Control replies bind both the server's
 // one-use challenge and the client's randomly sealed request.
 struct PhoneRequest: Sendable, Equatable, Codable {
-    enum Action: UInt8, Sendable, Codable { case refresh = 1, turnOn, turnOff, threshold, saveRule }
+    /// `sleep` turns Noctal off and puts the Mac to sleep. Macs that take it offer settings.
+    enum Action: UInt8, Sendable, Codable { case refresh = 1, turnOn, turnOff, threshold, saveRule, sleep }
     let action: Action
     let target: Int?
     private let flags: UInt8
@@ -180,7 +185,7 @@ struct PhoneRequest: Sendable, Equatable, Codable {
     }
     fileprivate var encoded: Data {
         get throws {
-            guard !extended, action != .saveRule, action == .threshold ? (0...99).contains(target ?? -1) : target == nil else { throw LinkError.badRecord }
+            guard !extended, action != .saveRule, action != .sleep, action == .threshold ? (0...99).contains(target ?? -1) : target == nil else { throw LinkError.badRecord }
             return Data([action.rawValue, flags, previous, UInt8(target ?? 255)])
         }
     }
@@ -239,5 +244,25 @@ extension PhonePair {
         let request = try JSONDecoder().decode(PhoneRequest.self, from: data)
         try request.validateExtended()
         return request
+    }
+}
+
+// Requests with their own format each have a marker for the proof slot and
+// their own keys. The marker is as unguessable as the proof itself.
+extension PhonePair {
+    func marker(_ frame: String, for challenge: Data) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: challenge, using: key(frame)))
+    }
+    func accepts(_ marker: Data, as frame: String, for challenge: Data) -> Bool {
+        HMAC<SHA256>.isValidAuthenticationCode(marker, authenticating: challenge, using: key(frame))
+    }
+
+    func seal(_ value: some Encodable, as purpose: String, challenge: Data, limit: Int) throws -> Data {
+        guard let packet = try AES.GCM.seal(JSONEncoder().encode(value), using: key(purpose), authenticating: challenge).combined,
+              packet.count <= limit else { throw LinkError.tooLarge }
+        return packet
+    }
+    func open<Value: Decodable>(_ packet: Data, as purpose: String, challenge: Data) throws -> Value {
+        try JSONDecoder().decode(Value.self, from: AES.GCM.open(AES.GCM.SealedBox(combined: packet), using: key(purpose), authenticating: challenge))
     }
 }
