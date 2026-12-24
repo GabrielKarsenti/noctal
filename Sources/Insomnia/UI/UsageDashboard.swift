@@ -197,9 +197,12 @@ private struct QuotaTitleBar: View {
         HStack(spacing: 10) {
             Spacer()
             Image(systemName: manager.isActive ? "eye" : "eye.slash")
-            Text(manager.isActive ? manager.remainingText : "Keep awake off")
+            Text(manager.isActive ? manager.remainingText : "Noctal is off")
                 .font(.callout).lineLimit(1).truncationMode(.tail)
             Button("Sleep controls", action:open)
+            Button { ChatsWindow.shared.show() } label: {
+                Image(systemName:"bubble.left.and.text.bubble.right")
+            }.help("Chats")
             Button { MacLink.shared.show() } label: {
                 Image(systemName:"iphone")
             }.help("iPhone connection")

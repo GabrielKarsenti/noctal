@@ -10,7 +10,7 @@ struct HotspotSetupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("iPhone hotspot", systemImage: "personalhotspot").font(.headline)
-            Text("While Noctal is On, it will try your hotspot after Wi-Fi has been disconnected for 5 seconds, and keep retrying if needed.")
+            Text("If Wi-Fi drops while Noctal is on, your Mac joins your iPhone’s hotspot.")
                 .font(.callout)
             TextField("iPhone hotspot name", text: $name).textFieldStyle(.roundedBorder)
             SecureField("Hotspot password", text: $password).textFieldStyle(.roundedBorder)
@@ -21,6 +21,7 @@ struct HotspotSetupView: View {
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
                 Button("Cancel") { dismiss() }
+                if !manager.config.hotspotSSID.isEmpty { Button("Stop using it", action: clear) }
                 Spacer()
                 Button("Save", action: save)
                     .buttonStyle(.borderedProminent)
@@ -30,6 +31,16 @@ struct HotspotSetupView: View {
         .padding(20)
         .frame(width: 340)
         .onAppear { name = manager.config.hotspotSSID }
+    }
+
+    private func clear() {
+        var config = manager.config
+        config.hotspotSSID = ""
+        do {
+            try manager.store.saveConfig(config)
+            manager.config = config
+            dismiss()
+        } catch { self.error = "Could not save: \(error.localizedDescription)" }
     }
 
     private func save() {
