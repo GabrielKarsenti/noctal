@@ -137,6 +137,12 @@ final class SessionManager {
         return duration > 0 && duration <= config.maxDuration
     }
 
+    /// Asks macOS to sleep now. Replaced in tests.
+    @ObservationIgnored var sleepMac: @MainActor () async throws -> Void = {
+        let result = try await CancellableCommand().run("/usr/bin/pmset", ["sleepnow"], timeout: 15)
+        if !result.succeeded { throw NSError(domain: "pmset", code: Int(result.status)) }
+    }
+
     private(set) var agentGateText: String?
     @ObservationIgnored private var deadlineTimer: Timer?
     @ObservationIgnored private var countdownTimer: Timer?
@@ -528,6 +534,16 @@ final class SessionManager {
         return session?.stopPolicy == policy
     }
 
+    /// Clears every stop condition, for this session and for the next ones the iPhone starts.
+    func keepAwakeIndefinitely() async {
+        if let rejection = await savePhonePolicy(StopPolicy()) {
+            Log.error("Could not clear the stop rule: \(rejection.rawValue)")
+            return
+        }
+        if session == nil, !(await startsWithSavedPhonePolicy()) { return }
+        Log.info("Keeping awake indefinitely, with no stop rule")
+    }
+
     func extend(by extra: TimeInterval) async {
         guard session != nil else { return }
         let ticket = endTicket
@@ -537,7 +553,7 @@ final class SessionManager {
     private func performExtend(by extra: TimeInterval, ticket: Int) async {
         guard let current = session, endTicket == ticket else { return }
         guard current.stopPolicy == nil else {
-            fail("Edit the time limit in the iPhone rule.")
+            fail("Change the time in Noctal’s menu.")
             return
         }
         var updated = SessionMath.extended(current, by: extra, now: clock(), maxDuration: config.maxDuration)
@@ -1233,10 +1249,7 @@ final class SessionManager {
         }
         // One timer at the deadline. Fire dates in the past fire immediately.
         let timer = Timer(fire: endsAt, interval: 0, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let s = self.session, s.isExpired(at: self.clock()) else { return }
-                await self.end(reason: .timer)
-            }
+            Task { @MainActor in await self?.deadlinePassed() }
         }
         timer.tolerance = 1
         RunLoop.main.add(timer, forMode: .common)
@@ -1244,6 +1257,30 @@ final class SessionManager {
 
         refreshCountdown()
         if !countdownPaused { armCountdownTimer() }
+    }
+
+    func deadlinePassed() async {
+        guard let s = session, s.isExpired(at: clock()) else { return }
+        // Only when the rule's own time ran out, not a recovery lease. And not
+        // late: a Mac that slept through it was just woken by someone.
+        let late = s.stopAt.map { clock().timeIntervalSince($0) }
+        await finish(s, reason: .timer, sleeping: late.map { (0..<60).contains($0) } == true)
+    }
+
+    /// Ends a session whose rule was met, then puts the Mac to sleep if the rule says so.
+    private func finish(_ met: Session, reason: EndReason, sleeping: Bool = true) async {
+        let ticket = endTicket + 1
+        guard case .restored = await end(reason: reason), sleeping, met.stopPolicy?.thenSleep == true,
+              endTicket == ticket else { return }
+        await sleepIfOff()
+    }
+
+    /// Puts the Mac to sleep, unless something is keeping it awake again.
+    func sleepIfOff() async {
+        guard session == nil, pendingEnd == nil, !quitRequested else { return }
+        Log.info("Putting the Mac to sleep")
+        do { try await sleepMac() }
+        catch { fail("Could not put Mac to sleep: \(error.localizedDescription)") }
     }
 
     func pollPhoneRule(
@@ -1274,7 +1311,7 @@ final class SessionManager {
             }
         }
         if usageHit || idleHit {
-            await end(reason: .phoneRule)
+            await finish(original, reason: .phoneRule)
         } else if original.remaining(at: now) <= 240,
                   original.stopAt.map({ $0 > original.endsAt }) ?? true {
             await setDuration(nil, renewing: true)
@@ -1306,10 +1343,7 @@ final class SessionManager {
     func pollCodexUsage(
         read: @MainActor () async -> Double? = CodexUsage.currentUsedPercent,
         checking activity: @MainActor () async -> Bool = { await AgentActivity.isBusy() },
-        sleep: @MainActor () async throws -> Void = {
-            let result = try await CancellableCommand().run("/usr/bin/pmset", ["sleepnow"], timeout: 15)
-            if !result.succeeded { throw NSError(domain: "pmset", code: Int(result.status)) }
-        }
+        sleep: (@MainActor () async throws -> Void)? = nil
     ) async {
         guard !checkingUsage, let original = session, let limit = original.codexLimit,
               pendingEnd == nil, !quitRequested else { return }
@@ -1357,7 +1391,7 @@ final class SessionManager {
                 }
                 Log.info(hitLimit ? "Codex limit reached" : "Both agents idle for 30 seconds")
             }
-            do { try await sleep() }
+            do { try await (sleep ?? sleepMac)() }
             catch { fail("Could not put Mac to sleep: \(error.localizedDescription)") }
         } else if original.remaining(at: clock()) <= 240 {
             await setDuration(nil, renewing: true)
@@ -1444,7 +1478,7 @@ final class SessionManager {
     private func endBody(_ reason: EndReason) -> String {
         switch reason {
         case .timer: "Time is up. Sleep is back to normal."
-        case .phoneRule: "A selected keep-awake condition was met. Sleep is back to normal."
+        case .phoneRule: "What you were waiting for happened. Sleep is back to normal."
         case .codexLimit: "Codex reached the remaining weekly allowance you set."
         case .agentsFinished: "Codex and Claude are idle. Sleep is back to normal."
         case .user: "Ended by you. Sleep is back to normal."

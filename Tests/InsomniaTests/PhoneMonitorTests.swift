@@ -124,8 +124,14 @@ final class PhoneMonitorTests: XCTestCase {
         }
         let idle = menuSize()
         XCTAssertEqual(idle.width,310,accuracy:1)
-        await manager.sleepAtCodexRemaining(65, orAgentsIdle: true)
-        await manager.pollCodexUsage(read: { 27 }, checking: { true }, sleep: { XCTFail() })
+        // The menu and the iPhone share one rule.
+        let rule = StopPolicy(timing: .duration(minutes: 120), codex: .init(remaining: 30, window: 10_080),
+                              idleSeconds: 30, thenSleep: true)
+        let rejection = await manager.savePhonePolicy(rule)
+        XCTAssertNil(rejection)
+        let started = await manager.startsWithSavedPhonePolicy()
+        XCTAssertTrue(started)
+        XCTAssertEqual(manager.remainingText, "On until Claude and Codex finish, Codex has 30% left, or time runs out, then sleep")
         let enabled = menuSize()
         XCTAssertGreaterThan(enabled.height, idle.height, "active details expand in the dropdown")
         XCTAssertEqual(enabled.width, idle.width)
@@ -152,11 +158,31 @@ final class PhoneMonitorTests: XCTestCase {
             }
         }
         try inspect(SessionDropdownView(manager:manager,showSettings:{}),width:310,name:"dropdown")
+        try inspect(SettingsView(manager:manager).frame(height:700),width:480,name:"settings")
         let unpaired = MacLink()
         XCTAssertNil(unpaired.pair)
         try inspect(MacLinkView(link:unpaired),width:532,name:"pairing")
         await manager.end(reason:.user)
-        XCTAssertEqual(menuSize(),idle,"ending a session restores the original menu geometry")
+        let cleared = await manager.savePhonePolicy(StopPolicy())
+        XCTAssertNil(cleared)
+        try inspect(SessionDropdownView(manager:manager,showSettings:{}),width:310,name:"dropdown-off")
+    }
+
+    func testTrustedPhonesOnlyListsReachableIPhones() throws {
+        func device(_ name: String, type: String = "iPhone", reality: String = "physical",
+                    pairing: String = "paired", tunnel: String = "connected") -> String {
+            """
+            {"identifier":"\(UUID().uuidString)","deviceProperties":{"name":"\(name)"},
+             "hardwareProperties":{"platform":"iOS","reality":"\(reality)","deviceType":"\(type)"},
+             "connectionProperties":{"pairingState":"\(pairing)","tunnelState":"\(tunnel)"}}
+            """
+        }
+        let list = [device("Mine"), device("Nearby", tunnel: "disconnected"), device("Away", tunnel: "unavailable"),
+                    device("Tablet", type: "iPad"), device("Simulator", reality: "simulated"),
+                    device("Stranger", pairing: "unpaired"), #"{"identifier":"not-a-device"}"#].joined(separator: ",")
+        let phones = try PhoneHandoff.phones(in: Data(#"{"result":{"devices":[\#(list)]}}"#.utf8))
+        XCTAssertEqual(phones.map(\.name), ["Mine", "Nearby"])
+        XCTAssertThrowsError(try PhoneHandoff.phones(in: Data("{}".utf8)))
     }
 
     func testPastedCode() throws {
@@ -244,6 +270,21 @@ final class PhoneMonitorTests: XCTestCase {
         }
         var unavailableUntil = Date.distantPast
         var count = 0
+        // The relay run goes through the real relay, with a throwaway pairing.
+        let away = ProcessInfo.processInfo.environment["INSOMNIA_SIM_RELAY"] == "1"
+        var tools = PhoneChats.Tools()
+        tools.chat = { .example($0) }
+        tools.live = { [:] }
+        tools.unavailable = { nil }
+        tools.summarize = { detail, _ in .init(happened: "Tested the relay.", now: "", next: "", made: Date(), messages: detail.chat.messages) }
+        let chats = PhoneChats(tools: tools, shelf: ChatSummaries(file: h.home.root.appending(path: "summaries.json")))
+        listener.handleChat = { chats.answer($0, id: "real") }
+        let settings = PhoneSettings(manager: m, sharing: { .init(titles: false, away: true) }, share: { _ in }, tools: .harmless)
+        listener.handleSettings = { await settings.answer($0) }
+        var slept = 0
+        m.sleepMac = { slept += 1 }
+        let relay = away ? RelayClient(pair: pair, side: .mac) : nil
+        defer { if let relay { Task { await relay.end() } } }
         listener.handle = { request in
             let now = Date()
             guard now >= unavailableUntil else { throw LinkError.unavailable }
@@ -251,32 +292,43 @@ final class PhoneMonitorTests: XCTestCase {
             var rejected: MonitorSnapshot.ControlRejection?
             do { try await controls.apply(request) }
             catch { rejected = error as? MonitorSnapshot.ControlRejection ?? .failed }
+            if request.action == .sleep && rejected == nil { await m.sleepIfOff() }
             if request.action == .turnOn && rejected == nil { unavailableUntil = now.addingTimeInterval(2) }
             return MonitorSnapshot(version: 1, captured: now,
                 codex: .init(provider: .codex, windows: [.init(minutes: 10_080, used: 8, measured: now,
                                                              resets: now.addingTimeInterval(3600), source: .rollout)],
-                             jobs: [], observed: true),
+                             jobs: away ? [.init(id: "tag", provider: .codex, title: "Test", state: .finished, updated: now, started: nil,
+                                                 model: nil, tokens: nil, partial: false)] : [], observed: true),
                 claude: .init(provider: .claude, windows: [.init(minutes: 300, used: 12, measured: now,
                                                                 resets: now.addingTimeInterval(3600), source: .statusLine)],
                               jobs: [], observed: true),
-                rule: controls.rule, includesTitles: false, activityMeasured: now, idle: .busy, rejection: rejected)
+                rule: controls.rule, includesTitles: false, activityMeasured: now, idle: .busy, rejection: rejected,
+                offers: .init(summaries: away, settings: true))
         }
         try listener.start(pair: pair, advertise: false)
+        if let relay {
+            Task { await relay.host(status: { _ in }, accept: { stream in Task { @MainActor in listener.accept(stream) } }) }
+            try await Task.sleep(for: .seconds(2))
+        }
         for _ in 1...100 where listener.port == nil { try await Task.sleep(for: .milliseconds(20)) }
         let port = try XCTUnwrap(listener.port)
         XCTAssertFalse(FileManager.default.fileExists(atPath: key.path))
-        let data = try JSONEncoder().encode(["key":pair.code, "port":String(port.rawValue)])
+        var record = ["key":pair.code, "port":String(port.rawValue)]
+        if away { record["relay"] = "1" }
+        let data = try JSONEncoder().encode(record)
         let scratch = directory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: scratch) }
         guard FileManager.default.createFile(atPath: scratch.path, contents: data, attributes: [.posixPermissions: 0o600])
         else { return XCTFail("Could not write disposable pairing.") }
         try FileManager.default.moveItem(at: scratch, to: key)
-        for _ in 0..<400 {
+        for _ in 0..<(away ? 900 : 400) {
             if let message = try? String(contentsOf: output, encoding: .utf8) {
                 XCTAssertTrue(message.hasPrefix("verified"), message)
                 XCTAssertGreaterThanOrEqual(count, 7)
                 XCTAssertFalse(h.guardFake.sleepDisabled)
                 XCTAssertEqual(m.savedPhonePolicy?.idleSeconds, 45)
+                XCTAssertEqual(try h.store.loadConfig()?.endFloor, 25)
+                XCTAssertEqual(slept, 1)
                 return
             }
             try await Task.sleep(for: .milliseconds(100))

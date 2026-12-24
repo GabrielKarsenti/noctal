@@ -19,7 +19,8 @@ struct Config: Codable, Equatable, Sendable {
     /// app, Docker Desktop or built-in protected (`FreezePlanner.builtInProtected`).
     /// Off: the freeze list only.
     var freezeAllApps: Bool = true
-    var dockerRule: Bool = true
+    /// No longer offered in Settings. Only a config written by hand turns it on.
+    var dockerRule: Bool = false
     var muteOnLidClose: Bool = false
     /// Save the display brightness and keyboard backlight, set both to zero
     /// on lid close and restore them on lid open. With sleep disabled macOS

@@ -16,7 +16,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(c.agentList.contains("com.microsoft.VSCode"))
         XCTAssertTrue(c.agentList.contains("com.todesktop.230313mzl4w4u92"))
         XCTAssertTrue(c.agentList.contains("io.tailscale.ipn.macsys"))
-        XCTAssertTrue(c.dockerRule)
+        XCTAssertFalse(c.dockerRule, "Docker is no longer offered in Settings")
         XCTAssertFalse(c.muteOnLidClose)
         XCTAssertTrue(c.darkenDisplayOnLidClose)
         XCTAssertTrue(c.freezeAllApps)

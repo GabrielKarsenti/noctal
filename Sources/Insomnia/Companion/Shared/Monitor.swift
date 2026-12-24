@@ -12,7 +12,7 @@ struct PlanWindow: Codable, Equatable, Sendable, Identifiable {
             switch self {
             case .rollout: "Codex activity log"
             case .desktop: "Claude Desktop"
-            case .account: "Claude usage cache"
+            case .account: "Your account, checked by your Mac"
             case .statusLine: "Claude Code status line"
             case .example: "Sample data"
             }
@@ -23,6 +23,8 @@ struct PlanWindow: Codable, Equatable, Sendable, Identifiable {
     let measured: Date
     let resets: Date?
     let source: Source
+    /// Set on an account reading when the Mac also has one its stop rule can use.
+    var backsRule: Bool? = nil
     var id: Int { minutes }
     var label: String {
         switch minutes {
@@ -122,6 +124,26 @@ struct StopPolicy: Codable, Equatable, Sendable {
     var codex: Threshold? = nil
     var claude: Threshold? = nil
     var idleSeconds: Int? = nil
+    /// Puts the Mac to sleep once a condition is met, instead of only letting it.
+    var thenSleep: Bool? = nil
+
+    /// The conditions as the end of a sentence, or nil when there are none.
+    var words: String? {
+        var parts: [String] = []
+        if idleSeconds != nil { parts.append("Claude and Codex finish") }
+        for (name, limit) in [("Codex", codex), ("Claude", claude)] {
+            if let limit { parts.append("\(name) has \(limit.remaining)% left\(limit.window == 300 ? " of its 5-hour limit" : "")") }
+        }
+        if timing != nil { parts.append("time runs out") }
+        return parts.isEmpty ? nil : parts.formatted(.list(type: .or))
+    }
+
+    /// "90 minutes", "2 hours" or "3 days".
+    static func words(minutes: Int) -> String {
+        let (count, unit) = minutes > 0 && minutes % 1_440 == 0 ? (minutes / 1_440, "day")
+            : minutes > 0 && minutes % 60 == 0 ? (minutes / 60, "hour") : (minutes, "minute")
+        return "\(count) \(unit)\(count == 1 ? "" : "s")"
+    }
 
     var monitorsAgents: Bool { codex != nil || claude != nil || idleSeconds != nil }
     var isIndefinite: Bool { timing == nil && !monitorsAgents }
@@ -154,7 +176,10 @@ struct MacRule: Codable, Equatable, Sendable {
     var selectedPolicy: StopPolicy {
         if let policy { return policy }
         var selection = StopPolicy()
-        if let remaining { selection.codex = .init(remaining: remaining, window: 10_080) }
+        if let remaining {
+            selection.codex = .init(remaining: remaining, window: 10_080)
+            selection.thenSleep = true
+        }
         if requiresIdle { selection.idleSeconds = 30 }
         if let leaseEnd { selection.timing = .endTime(leaseEnd) }
         return selection
@@ -172,13 +197,7 @@ struct MacRule: Codable, Equatable, Sendable {
     var description: String {
         if !enabled { return "Noctal is off" }
         if let policy {
-            if policy.isIndefinite { return "Keep awake indefinitely" }
-            var choices: [String] = []
-            if policy.timing != nil { choices.append("Time limit") }
-            if policy.codex != nil { choices.append("Codex limit") }
-            if policy.claude != nil { choices.append("Claude limit") }
-            if policy.idleSeconds != nil { choices.append("Both agents idle") }
-            return choices.joined(separator: " or ")
+            return "On until " + (policy.words ?? "you turn it off") + (policy.thenSleep == true ? ", then sleep" : "")
         }
         if let remaining {
             return requiresIdle ? "\(remaining)% Codex left or both apps idle" : "\(remaining)% Codex left"
@@ -201,6 +220,22 @@ struct MonitorSnapshot: Codable, Equatable, Sendable {
     var activityMeasured: Date? = nil
     var idle: IdleObservation? = nil
     var rejection: ControlRejection? = nil
+    var offers: Offers? = nil
+    var usageCheck: UsageCheck? = nil
+
+    /// What the Mac does for the phone beyond reports. Older versions leave it out.
+    struct Offers: Codable, Equatable, Sendable {
+        var summaries: Bool
+        /// Sending prompts was removed. Phones from before that still expect the key.
+        var prompts = false
+        /// Shows and changes its settings, and goes to sleep when asked.
+        var settings: Bool? = nil
+    }
+    /// The Mac's latest question to Codex and Claude about how much is left.
+    struct UsageCheck: Codable, Equatable, Sendable {
+        var running: Bool
+        var failed: [AgentName]
+    }
 
     enum IdleObservation: String, Codable, Sendable {
         case idle, busy, unavailable
@@ -253,8 +288,8 @@ enum LinkError: Error, LocalizedError {
         case .badRecord: "This update couldn’t be verified. Refresh or pair with the Mac again."
         case .expired: "The Mac sent an older update. The last verified reading is still here."
         case .storage: "Noctal couldn’t save the pairing securely. Unlock the device and try again."
-        case .unavailable: "Can’t reach your Mac. Check that Noctal is sharing on the same Wi-Fi."
-        case .deadline: "Your Mac didn’t respond. Check Wi-Fi and Local Network access."
+        case .unavailable: "Can’t reach your Mac. Check that it’s awake and sharing in Noctal, and either online or close to you."
+        case .deadline: "Your Mac didn’t respond. Check that it’s awake, and either online or close to you."
         case .cannotOpen: "Choose the same Insomnia folder you selected on your Mac. Let Files finish downloading."
         case .wrongMac: "The file belongs to a different pairing. Enter the current private code on your Mac."
         case .tooLarge: "This file is too large to be a Noctal update."
