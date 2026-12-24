@@ -10,7 +10,7 @@ struct Dashboard: View {
     var body: some View {
         let live = store.isSample || store.isLive(at: now)
         let awake = value.rule.keepsAwake
-        SkyPage(title: "Noctal", awake: awake, overcast: !live, refresh: { await store.refresh(force: true) }) {
+        SkyPage(title: "Noctal", awake: awake, overcast: !live && store.asleepSince == nil, refresh: { await store.refreshUsage() }) {
             ConnectionButton(store: store, live: live)
         } hero: {
             MacHero(store: store, rule: value.rule, captured: value.captured, now: now, live: live)
@@ -31,8 +31,9 @@ struct ConnectionButton: View {
     let live: Bool
 
     var body: some View {
-        let name = store.isSample ? "Demo" : live ? "Wi-Fi" : store.source == .drive ? "Folder" : "Offline"
-        let symbol = store.isSample ? "laptopcomputer" : live ? "wifi" : store.source == .drive ? "folder" : "wifi.slash"
+        let asleep = store.asleepSince != nil
+        let name = store.isSample ? "Demo" : asleep ? "Asleep" : live ? store.source.rawValue : store.source == .drive ? "Folder" : "Offline"
+        let symbol = store.isSample ? "laptopcomputer" : asleep ? "moon.zzz" : live ? store.source.symbol : store.source == .drive ? "folder" : "wifi.slash"
         Button { store.presenting = .settings } label: {
             Label(name, systemImage: symbol).font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white).padding(.horizontal, 15).frame(height: 38)
@@ -49,13 +50,20 @@ private struct MacHero: View {
     let captured: Date
     let now: Date
     let live: Bool
+    @State private var confirmingSleep = false
+
+    private var asleep: Bool { store.asleepSince != nil }
 
     var body: some View {
-        SkyHero(awake: rule.keepsAwake, overcast: !live, title: title, message: message) {
+        SkyHero(awake: rule.keepsAwake, overcast: !live && !asleep, title: title, message: message) {
             VStack(spacing: 12) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { buttons }
-                    VStack(spacing: 10) { buttons }
+                    HStack(spacing: 8) { power; stopRule; sleep }
+                    VStack(spacing: 10) {
+                        power
+                        HStack(spacing: 10) { stopRule; sleep }
+                    }
+                    VStack(spacing: 10) { power; stopRule; sleep }
                 }
                 if let note = store.controlNote {
                     Text(note).font(.footnote).foregroundStyle(.white.opacity(0.9))
@@ -64,44 +72,74 @@ private struct MacHero: View {
         }
     }
 
-    @ViewBuilder private var buttons: some View {
-        if live {
+    @ViewBuilder private var power: some View {
+        if live && !asleep {
             Button { store.send(rule.keepsAwake ? .turnOff : .turnOn, expecting: rule) } label: {
                 Text(rule.keepsAwake ? "Turn off" : "Turn on").lineLimit(1).opacity(store.sending ? 0 : 1)
                     .overlay { if store.sending { ProgressView().tint(Color(hex: 0x0E1A2E)) } }
             }
-            .buttonStyle(SkyAction())
+            .buttonStyle(SkyAction(inset: 20))
             .disabled(!store.allowsControl || store.sending)
+            .animation(.easeOut(duration: 0.15), value: store.sending)
             .accessibilityLabel(rule.keepsAwake ? "Turn Noctal off" : "Turn Noctal on")
         } else {
             Button { Task { await store.refresh(force: true) } } label: {
-                Text(store.busy ? "Connecting…" : "Reconnect").lineLimit(1)
+                Text(store.busy ? "Connecting…" : asleep ? "Check again" : "Reconnect").lineLimit(1)
             }
-            .buttonStyle(SkyAction()).disabled(store.busy || store.sending)
+            .buttonStyle(SkyAction(inset: 20)).disabled(store.busy || store.sending)
         }
-        Button { store.presenting = .sleep } label: {
-            Text("Stop rule").font(.headline).foregroundStyle(.white).lineLimit(1)
-                .padding(.horizontal, 24).frame(minHeight: 50).glassCapsule()
+    }
+    private var stopRule: some View {
+        Button { store.presenting = .sleep } label: { GlassLabel("Stop when") }.buttonStyle(.plain)
+    }
+    @ViewBuilder private var sleep: some View {
+        if live && !asleep && store.offersSettings {
+            Button { confirmingSleep = true } label: { GlassLabel("Sleep") }
+                .buttonStyle(.plain).disabled(!store.allowsControl || store.sending)
+                .accessibilityLabel("Put your Mac to sleep")
+                .sleepConfirmation($confirmingSleep, store: store, rule: rule)
         }
-        .buttonStyle(.plain)
     }
 
     private var title: String {
+        if asleep { return "Your Mac is asleep" }
         if !live { return "Can’t reach your Mac" }
         if rule.power == .restoring { return "Your Mac is changing over" }
         return rule.keepsAwake ? "Your Mac is staying awake" : "Your Mac can sleep"
     }
 
     private var message: String {
+        if asleep { return "Open it or press a key to wake it. Your iPhone can’t." }
         let conditions = Copy.conditions(rule, now: now)
         if !live {
             return (rule.keepsAwake ? "It was staying awake at " : "It was free to sleep at ") + Copy.soon(captured, now: now) + "."
         }
         if rule.power == .restoring { return "This takes a few seconds." }
         if rule.keepsAwake {
-            return conditions.map { "Until \($0)." } ?? "Until you turn it off."
+            return conditions.map { "Until \($0)\(rule.selectedPolicy.thenSleep == true ? ", then it goes to sleep" : "")." } ?? "Until you turn it off."
         }
         return conditions.map { "Turn it on to stay awake until \($0)." } ?? "Turn it on to keep it awake."
+    }
+}
+
+private struct GlassLabel: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).font(.headline).foregroundStyle(.white).lineLimit(1)
+            .padding(.horizontal, 20).frame(minHeight: 50).glassCapsule()
+    }
+}
+
+extension View {
+    /// Asks first, because the phone can't undo it.
+    func sleepConfirmation(_ shown: Binding<Bool>, store: PhoneStore, rule: MacRule) -> some View {
+        confirmationDialog("Put your Mac to sleep?", isPresented: shown, titleVisibility: .visible) {
+            Button("Put to sleep") { store.send(.sleep, expecting: rule) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Anything running on it stops until it wakes, and your iPhone can’t wake it.")
+        }
     }
 }
 
@@ -149,7 +187,7 @@ private struct PlanLevel: View {
         .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(agent.rawValue), \(window.map { $0.remainingText + " left this week" } ?? "no reading"). \(caption(old: old))"
-            + (stop.map { ". Stop rule at \($0)%" } ?? ""))
+            + (stop.map { ". Turns off at \($0)%" } ?? ""))
     }
 
     private func caption(old: Bool) -> String {
