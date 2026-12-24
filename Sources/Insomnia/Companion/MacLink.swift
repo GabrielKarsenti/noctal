@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Network
 import Observation
 import SwiftUI
 
@@ -23,15 +24,35 @@ final class MacLink {
     private(set) var problem: String?
     private(set) var showCode = false
     private(set) var copied = false
+    private(set) var phones: [TrustedPhone] = []
+    private(set) var handingTo: TrustedPhone?
+    private(set) var handoffNote: String?
+    /// Reachable through the relay when the phone is on another network.
+    private(set) var away = true
+    private(set) var awayText = ""
+    @ObservationIgnored private let usage = LiveUsage()
+    @ObservationIgnored private let chats = PhoneChats()
+    @ObservationIgnored private var relay: RelayClient?
+    @ObservationIgnored private var relayUpkeep: Task<Void,Never>?
+    @ObservationIgnored private var wakeObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private let paths = NWPathMonitor()
+    @ObservationIgnored private var lastPath: String?
     @ObservationIgnored private var clipboardOwner: Int?
     @ObservationIgnored private var eraseTask: Task<Void,Never>?
-    func connect(to manager: SessionManager) {
+    func connect(to manager: SessionManager) async {
         self.manager = manager
         titles = storage.object(forKey: "phone.includeTitles") as? Bool ?? true
         folder = storage.url(forKey: "phone.updateDirectory")
+        away = storage.object(forKey: "phone.away") as? Bool ?? true
+        storage.removeObject(forKey: "phone.prompts") // From when the phone could send prompts.
+        watchNetwork()
         guard storage.bool(forKey: "phone.enabled") else { return }
         do {
-            guard let saved = try PairStore.load() else { throw LinkError.storage }
+            // After an update macOS can hold this until someone answers a Keychain
+            // prompt. The rest of Noctal, and keeping awake, must not wait for that.
+            let saved = try await Task.detached(priority: .userInitiated) { try PairStore.load() }.value
+            guard pair == nil, storage.bool(forKey: "phone.enabled") else { return }
+            guard let saved else { throw LinkError.storage }
             try resume(saved)
         } catch { problem = error.localizedDescription }
     }
@@ -65,22 +86,139 @@ final class MacLink {
             updated.rule = self.rule()
             self.summary = updated
             self.listener.snapshot = updated
+            // Answer now with what this Mac knows. The phone asks again
+            // for the new numbers, which take a few seconds.
+            if request.action == .refresh { self.usage.refresh() }
+            if request.action == .sleep, rejection == nil {
+                // Late enough for the answer to reach the phone first.
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    await manager.sleepIfOff()
+                }
+            }
+            updated = self.dressed(updated)
             updated.rejection = rejection
             Log.info("iPhone request \(rejection == nil ? "confirmed" : "rejected"): \(request.action)")
             return updated
+        }
+        listener.handleChat = { [weak self] request in
+            guard let self, self.pair?.identifier == value.identifier else { return ChatReply(problem: "Your Mac stopped sharing.") }
+            let id = await self.monitor.chatID(for: request.chat)
+            return self.chats.answer(request, id: id)
+        }
+        listener.handleSettings = { [weak self] request in
+            guard let self, let manager = self.manager else { return nil }
+            let settings = PhoneSettings(manager: manager, sharing: { .init(titles: self.titles, away: self.away) }, share: { new in
+                guard self.pair?.identifier == value.identifier else { return }
+                if new.titles != self.titles { self.includeTitles(new.titles) }
+                if new.away != self.away { self.reachAway(new.away, after: .seconds(2)) }
+            })
+            let reply = await settings.answer(request)
+            return self.pair?.identifier == value.identifier ? reply : nil
         }
         do { try listener.start(pair: value) }
         catch { network = "Local network unavailable. Try reconnecting." }
         storage.set(true, forKey: "phone.enabled")
         problem = nil
+        usage.load()
         schedule()
+        startRelay()
     }
+
+    // MARK: Away from this Wi-Fi
+
+    private func startRelay() {
+        stopRelay()
+        guard away, let pair else { return }
+        let client = RelayClient(pair: pair, side: .mac)
+        relay = client
+        awayText = "Connecting…"
+        let status: @Sendable (Bool) -> Void = { [weak self] up in
+            Task { @MainActor [weak self] in
+                guard let self, self.relay === client else { return }
+                self.awayText = up ? "Ready" : "Reconnecting…"
+                Log.info("iPhone relay: \(up ? "ready" : "disconnected")")
+            }
+        }
+        let accept: @Sendable (RelayStream) -> Void = { [weak self] stream in
+            Task { @MainActor [weak self] in
+                guard let self, self.relay === client else { return stream.cancel() }
+                self.listener.accept(stream)
+            }
+        }
+        Task { await client.host(status: status, accept: accept) }
+        relayUpkeep = Task {
+            while !Task.isCancelled {
+                await RelayHost.noctal.stayAwake()
+                try? await Task.sleep(for: .seconds(3 * 3600))
+            }
+        }
+    }
+    private func stopRelay() {
+        relayUpkeep?.cancel()
+        relayUpkeep = nil
+        if let relay { Task { await relay.end() } }
+        relay = nil
+        awayText = ""
+    }
+    private func watchNetwork() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.relay?.reconnect() }
+        }
+        paths.pathUpdateHandler = { [weak self] path in
+            let name = path.status == .satisfied ? path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name).sorted().joined(separator: " ") : ""
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.lastPath = name }
+                if let last = self.lastPath, last != name, !name.isEmpty { await self.relay?.reconnect() }
+            }
+        }
+        paths.start(queue: .global(qos: .utility))
+    }
+    /// `delay` lets the answer to a phone that came through the relay leave first.
+    func reachAway(_ enabled: Bool, after delay: Duration = .zero) {
+        away = enabled
+        storage.set(enabled, forKey: "phone.away")
+        Task {
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard away == enabled else { return }
+            if enabled { startRelay() } else { stopRelay() }
+        }
+    }
+
     func enable() {
         do {
             let value = try PairStore.load() ?? .random()
             try PairStore.store(value)
             try resume(value)
             showCode = true
+        } catch { problem = error.localizedDescription }
+    }
+    func findPhones() {
+        handoffNote = nil
+        Task { phones = await PhoneHandoff.reachable() }
+    }
+    /// Pairs a phone this Mac already trusts, without showing the code.
+    func pairPhone(_ phone: TrustedPhone) {
+        guard handingTo == nil else { return }
+        handoffNote = nil
+        do {
+            let value = try pair ?? PairStore.load() ?? .random()
+            if pair == nil {
+                try PairStore.store(value)
+                try resume(value)
+            }
+            handingTo = phone
+            Task {
+                defer { handingTo = nil }
+                do {
+                    let opened = try await PhoneHandoff.deliver(value, to: phone)
+                    handoffNote = opened ? "Paired. Noctal is open on \(phone.name)."
+                        : "Sent. Unlock \(phone.name) and open Noctal to finish."
+                    Log.info("iPhone pairing delivered\(opened ? "" : "; phone not opened")")
+                } catch { handoffNote = error.localizedDescription }
+            }
         } catch { problem = error.localizedDescription }
     }
     func reveal(_ visible: Bool) { showCode = visible && pair != nil }
@@ -179,8 +317,11 @@ final class MacLink {
     private func stopTasks() {
         generation = UUID()
         refreshLoop?.cancel()
+        stopRelay()
         listener.stop()
         listener.handle = nil
+        listener.handleChat = nil
+        listener.handleSettings = nil
         summary = nil
         lastExport = nil
     }
@@ -199,6 +340,13 @@ final class MacLink {
         snapshot.captured = now
         snapshot.codex.windows.removeAll { !$0.isValid(at: now) }
         snapshot.claude.windows.removeAll { !$0.isValid(at: now) }
+        return dressed(snapshot)
+    }
+    /// Adds what only a phone on a live connection needs.
+    private func dressed(_ snapshot: MonitorSnapshot) -> MonitorSnapshot {
+        var snapshot = snapshot
+        usage.apply(to: &snapshot)
+        snapshot.offers = .init(summaries: ChatSummarizer.unavailable == nil, settings: true)
         return snapshot
     }
 
@@ -220,9 +368,13 @@ final class MacLink {
                 value.rule = self.rule()
                 self.summary = value
                 self.listener.snapshot = value
+                self.usage.load()
                 if let dir = self.folder, Date().timeIntervalSince(self.lastExport ?? .distantPast) >= 28 {
                     do {
-                        let blob = try pair.seal(value)
+                        var export = value
+                        self.usage.apply(to: &export)
+                        export.usageCheck = nil
+                        let blob = try pair.seal(export)
                         try await Task.detached(priority: .utility) {
                             try SnapshotFolder.write(blob, in: dir)
                         }.value
@@ -252,6 +404,7 @@ final class MacLink {
             panel.center()
         }
         showCode = false
+        findPhones()
         NSApp.activate(ignoringOtherApps: true)
         window?.center()
         window?.makeKeyAndOrderFront(nil)
@@ -298,10 +451,22 @@ struct MacLinkView: View {
                         }
                     }
                 }
-                Text("Your paired phone can turn Noctal on or off and edit its keep-awake rule over Wi-Fi.").font(.caption).foregroundStyle(.secondary)
+                TrustedPhones(link: link)
+                Text("Your paired phone can turn Noctal on or off, put this Mac to sleep, change every Noctal setting, and ask for a summary of a chat, written on this Mac.").font(.caption).foregroundStyle(.secondary)
                 Toggle("Include chat titles", isOn: Binding(get: { link.titles }, set: link.includeTitles))
                 Divider()
                 Text("Away from this Wi-Fi").font(.headline)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Toggle("Reach this Mac from anywhere", isOn: Binding(get: { link.away }, set: { link.reachAway($0) }))
+                        Spacer()
+                        Text(link.awayText).foregroundStyle(.secondary)
+                    }
+                    Text("Your phone connects through an internet relay. Everything is encrypted with your pairing key first, so the relay can’t read it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("With no internet, a phone close to this Mac connects to it directly. Keep Wi-Fi turned on for both.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let folder = link.folder {
                     Text(folder.path).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                     HStack {
@@ -310,7 +475,7 @@ struct MacLinkView: View {
                         Button("Stop saving updates") { link.excludeFolder() }
                     }
                 } else {
-                    Text("Optionally save an encrypted update every 30 seconds. Choose iCloud Drive here, then select the Insomnia folder on your phone.")
+                    Text("You can also save an encrypted update every 30 seconds. Choose iCloud Drive here, then select the Insomnia folder on your phone.")
                     Button("Choose update folder…") { link.chooseFolder() }
                 }
                 Text("Your Mac needs to be awake. iCloud delivery can take longer. Stopping updates leaves the last encrypted file in the folder.")
@@ -318,10 +483,11 @@ struct MacLinkView: View {
                 Button("Stop sharing and forget pairing…", role: .destructive) { confirm = true }
             } else {
                 Text("Check Codex and Claude from your phone.").font(.headline)
-                Text("Share plan readings, active and recent coding sessions, and the current sleep rule. The paired phone can turn Noctal on or off and edit the keep-awake rule over Wi-Fi. Prompts, replies, files and account credentials stay on this Mac.")
+                Text("Share plan readings, active and recent coding sessions, and the current sleep rule. The paired phone can turn Noctal on or off, put this Mac to sleep, change Noctal’s settings and ask for chat summaries. Full chats, files and account credentials stay on this Mac.")
                 Toggle("Include chat titles", isOn: Binding(get: { link.titles }, set: link.includeTitles))
-                Text("Both devices need local network access. After pairing you can also choose a private update folder in iCloud Drive.")
+                Text("Pair on the same Wi-Fi with local network access. After that your phone also reaches this Mac from other networks, end-to-end encrypted.")
                     .foregroundStyle(.secondary)
+                TrustedPhones(link: link)
                 Button("Start sharing and show code") { link.enable() }
                     .buttonStyle(.borderedProminent)
             }
@@ -335,6 +501,24 @@ struct MacLinkView: View {
             Button("Forget pairing",role:.destructive) { link.forget() }
             Button("Cancel",role:.cancel) {}
         } message: { Text("This stops access to new updates on all paired devices. Previously saved snapshots remain on those devices.") }
+    }
+}
+
+/// One button for each iPhone this Mac trusts and can reach.
+private struct TrustedPhones: View {
+    let link: MacLink
+
+    var body: some View {
+        if !link.phones.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(link.phones) { phone in
+                    Button(link.handingTo == phone ? "Pairing…" : "Pair \(phone.name)") { link.pairPhone(phone) }
+                        .disabled(link.handingTo != nil)
+                }
+                Text(link.handoffNote ?? "No code needed for an iPhone this Mac already trusts. Unlock it first.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -374,7 +558,8 @@ struct PhoneControls {
 
         switch request.action {
         case .refresh: return
-        case .turnOff:
+        case .turnOff, .sleep:
+            if request.action == .sleep && !before.enabled { return }
             guard before.enabled, case .restored = await manager.end(reason: .user),
                   !manager.isActive else { throw MonitorSnapshot.ControlRejection.failed }
             if let left = before.remaining {

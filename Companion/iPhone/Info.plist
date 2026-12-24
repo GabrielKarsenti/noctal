@@ -17,5 +17,5 @@
 <key>UIUserInterfaceStyle</key><string>Dark</string>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 <key>NSBonjourServices</key><array><string>_insomnia-feed._tcp</string></array>
-<key>NSLocalNetworkUsageDescription</key><string>Find your paired Mac, control Noctal, and read encrypted Codex and Claude updates over Wi-Fi.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Find your paired Mac, control Noctal, and read encrypted Codex and Claude updates over Wi-Fi or directly when it’s close by.</string>
 </dict></plist>

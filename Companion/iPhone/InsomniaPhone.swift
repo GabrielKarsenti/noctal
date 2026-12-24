@@ -5,9 +5,7 @@ struct InsomniaPhone: App {
     @State private var store = PhoneStore()
     var body: some Scene {
         WindowGroup {
-            // The status bar always sits on the sky, so it stays white. The
-            // ground below switches between light and dark on its own.
-            PhoneHome(store: store).preferredColorScheme(.dark)
+            PhoneHome(store: store)
         }
     }
 }
@@ -55,6 +53,10 @@ private struct MainPages: View {
                 }
                 Tab("Usage", systemImage: "chart.xyaxis.line", value: PhoneStore.Page.usage) {
                     Clocked(store: store) { now in UsagePage(store: store, report: report, now: now) }
+                        .toolbarColorScheme(awake ? .light : .dark, for: .tabBar)
+                }
+                Tab("Settings", systemImage: "switch.2", value: PhoneStore.Page.settings) {
+                    MacSettingsPage(store: store, rule: report.rule)
                         .toolbarColorScheme(awake ? .light : .dark, for: .tabBar)
                 }
             }
@@ -136,40 +138,45 @@ struct SkyPage<Hero: View, Trailing: View, Ground: View>: View {
             let wide = space.size.width > 690
             let margin: CGFloat = wide ? 32 : space.size.width < 370 ? 18 : 24
             let edges = space.safeAreaInsets
-            if wide && splits {
-                HStack(spacing: 0) {
+            Group {
+                if wide && splits {
+                    HStack(spacing: 0) {
+                        ScrollView {
+                            hero().environment(\.colorScheme, .dark).environment(\.skyPanel, SkyPanel(height: space.size.height, overhang: max(edges.leading, edges.trailing)))
+                        }
+                        .scrollBounceBehavior(.basedOnSize).scrollIndicators(.hidden).scrollClipDisabled()
+                        .overlay(alignment: .top) { SkyHeader(title: title, trailing: trailing).padding(.horizontal, margin) }
+                        .frame(width: space.size.width * 0.49)
+                        ScrollView { groundColumn(margin).padding(.top, 20) }
+                            .scrollIndicators(.hidden)
+                            .refreshable { await refresh?() }
+                            .background(groundColor.ignoresSafeArea())
+                    }
+                    .background { backdrop }
+                } else {
                     ScrollView {
-                        hero().environment(\.skyPanel, SkyPanel(height: space.size.height, overhang: max(edges.leading, edges.trailing)))
+                        VStack(spacing: 0) {
+                            hero().environment(\.colorScheme, .dark).environment(\.smallSky, space.size.height < 700)
+                            groundColumn(margin + max(edges.leading, edges.trailing)).background(groundColor)
+                        }
                     }
-                    .scrollBounceBehavior(.basedOnSize).scrollIndicators(.hidden).scrollClipDisabled()
-                    .overlay(alignment: .top) { SkyHeader(title: title, trailing: trailing).padding(.horizontal, margin) }
-                    .frame(width: space.size.width * 0.49)
-                    ScrollView { groundColumn(margin).padding(.top, 20) }
-                        .scrollIndicators(.hidden)
-                        .refreshable { await refresh?() }
-                        .background(groundColor.ignoresSafeArea())
-                }
-                .background { backdrop }
-            } else {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        hero().environment(\.smallSky, space.size.height < 700)
-                        groundColumn(margin + max(edges.leading, edges.trailing)).background(groundColor)
+                    .scrollIndicators(.hidden)
+                    .refreshable { await refresh?() }
+                    .onScrollGeometryChange(for: Double.self) { scroll in
+                        min(1, max(0, (scroll.contentOffset.y + scroll.contentInsets.top) / 70))
+                    } action: { _, value in covered = value }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        SkyHeader(title: title, trailing: trailing)
+                            .padding(.horizontal, margin + max(edges.leading, edges.trailing))
+                            .background { skyTop.opacity(covered).ignoresSafeArea() }
                     }
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                    .background { backdrop }
                 }
-                .scrollIndicators(.hidden)
-                .refreshable { await refresh?() }
-                .onScrollGeometryChange(for: Double.self) { scroll in
-                    min(1, max(0, (scroll.contentOffset.y + scroll.contentInsets.top) / 70))
-                } action: { _, value in covered = value }
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    SkyHeader(title: title, trailing: trailing)
-                        .padding(.horizontal, margin + max(edges.leading, edges.trailing))
-                        .background { skyTop.opacity(covered).ignoresSafeArea() }
-                }
-                .ignoresSafeArea(.container, edges: .horizontal)
-                .background { backdrop }
             }
+            // Sets the status bar: over the sky, so always white, except on
+            // a wide screen, where the clock can sit beside the ground.
+            .preferredColorScheme(wide && awake ? .light : .dark)
         }
         .animation(.smooth(duration: reduceMotion ? 0.3 : SkyScene.turnTime), value: awake)
     }
@@ -200,7 +207,7 @@ private struct SkyHeader<Trailing: View>: View {
             Spacer(minLength: 8)
             trailing().dynamicTypeSize(...DynamicTypeSize.xxLarge).layoutPriority(1)
         }
-        .frame(minHeight: 48).padding(.bottom, 4)
+        .frame(minHeight: 48).padding(.bottom, 4).environment(\.colorScheme, .dark)
     }
 }
 
