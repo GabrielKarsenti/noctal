@@ -53,7 +53,7 @@ struct LookingForMac: View {
             ConnectionButton(store: store, live: false)
         } hero: {
             SkyHero(awake: false, title: "Looking for your Mac",
-                    message: store.lastFailure ?? "Keep Noctal open on your Mac, and stay on the same Wi-Fi.") {
+                    message: store.lastFailure ?? "Keep Noctal open on your Mac. The first connection is quickest on the same Wi-Fi.") {
                 Button { Task { await store.refresh(force: true) } } label: { Text(store.busy ? "Connecting…" : "Try again") }
                     .buttonStyle(SkyAction()).disabled(store.busy)
             }
@@ -113,7 +113,7 @@ struct ConnectionSettings: View {
             if store.isSample {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Sample Mac").font(.title.weight(.bold)).tracking(-0.6)
-                    Caption("The chats, usage and stop rule in this demo are made up. Pair your Mac to see your own.")
+                    Caption("The chats, usage and settings in this demo are made up. Pair your Mac to see your own.")
                 }
                 Button("Exit demo") { store.unlink() }.buttonStyle(BigAction())
             } else {
@@ -139,10 +139,12 @@ struct ConnectionSettings: View {
                         .fontWeight(.semibold).frame(minHeight: 44)
                     }
                 }
-                Button("Refresh now") { Task { await store.refresh() } }.buttonStyle(BigAction()).disabled(store.busy)
+                Button("Refresh now") { Task { await store.refreshUsage() } }.buttonStyle(BigAction()).disabled(store.busy)
                 VStack(alignment: .leading, spacing: 8) {
                     Heading("Away from Wi-Fi")
-                    Caption("On your Mac, choose an update folder in iCloud Drive, then open the same Insomnia folder here. Updates arrive when iCloud finishes syncing.")
+                    Caption("On any other network, Noctal reaches your Mac over the internet. Everything is encrypted with your pairing key first, so the relay in between can’t read it.")
+                    Caption("Without internet, it connects straight to your Mac when you’re close to it. Keep Wi-Fi turned on for both, even with no network to join.")
+                    Caption("As a backup, choose an update folder in iCloud Drive on your Mac and open the same Insomnia folder here.")
                     Button(store.hasFolder ? "Change update folder" : "Choose update folder") { choose = true }
                         .fontWeight(.semibold).frame(minHeight: 44)
                     if store.hasFolder {
@@ -152,7 +154,7 @@ struct ConnectionSettings: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Heading("On this iPhone")
-                    Caption("Noctal keeps the last update and seven days of usage readings. It never receives prompts, replies or account details.")
+                    Caption("Noctal keeps the last update and seven days of usage readings. A chat summary arrives only when you ask and isn’t saved. Whole chats and account details stay on your Mac.")
                     Button("Forget Mac", role: .destructive) { confirm = true }
                         .fontWeight(.semibold).foregroundStyle(.red).frame(minHeight: 44)
                 }

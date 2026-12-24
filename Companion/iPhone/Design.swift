@@ -64,6 +64,10 @@ enum Copy {
     static func minutes(_ count: Int) -> String {
         Duration.seconds(count * 60).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated))
     }
+    /// The shortest way to write a length: "30m", "4h", "1h 30m", "3d".
+    static func short(_ seconds: Int) -> String {
+        Duration.seconds(seconds).formatted(.units(allowed: [.days, .hours, .minutes], width: .narrow))
+    }
     static func model(_ name: String) -> String {
         if name.hasPrefix("claude-") {
             let elements = name.dropFirst(7).split(separator: "-")
@@ -75,7 +79,7 @@ enum Copy {
         return name
     }
 
-    /// The stop rule as the end of a sentence: "Codex drops to 65% or both apps are idle".
+    /// The stop rule as the end of a sentence: "Codex has 65% left or Claude and Codex finish".
     static func conditions(_ rule: MacRule, now: Date) -> String? {
         let policy = rule.selectedPolicy
         var parts: [String] = []
@@ -91,10 +95,10 @@ enum Copy {
         }
         for (agent, limit) in [(AgentName.codex, policy.codex), (.claude, policy.claude)] {
             guard let limit else { continue }
-            parts.append(limit.window == 300 ? "\(agent.rawValue)’s 5-hour limit drops to \(limit.remaining)%"
-                : "\(agent.rawValue) drops to \(limit.remaining)%")
+            parts.append(limit.window == 300 ? "\(agent.rawValue)’s 5-hour limit has \(limit.remaining)% left"
+                : "\(agent.rawValue) has \(limit.remaining)% left")
         }
-        if policy.idleSeconds != nil { parts.append("both apps are idle") }
+        if policy.idleSeconds != nil { parts.append("Claude and Codex finish") }
         return parts.isEmpty ? nil : parts.formatted(.list(type: .or))
     }
 }
@@ -167,9 +171,10 @@ struct BigAction: ButtonStyle {
 
 /// The main action in the sky, where the ground's colours don't apply.
 struct SkyAction: ButtonStyle {
+    var inset: CGFloat = 26
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.headline).padding(.horizontal, 26).frame(minHeight: 50)
+        configuration.label.font(.headline).padding(.horizontal, inset).frame(minHeight: 50)
             .foregroundStyle(Color(hex: 0x0E1A2E)).background(.white, in: .capsule)
             .opacity(configuration.isPressed ? 0.8 : enabled ? 1 : 0.5)
     }
