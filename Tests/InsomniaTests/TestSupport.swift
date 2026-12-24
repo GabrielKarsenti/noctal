@@ -489,7 +489,7 @@ struct Harness {
     ) -> SessionManager {
         let c = clock
         let lid = clamshell
-        return SessionManager(
+        let manager = SessionManager(
             paths: home.paths,
             sleepGuard: guardFake,
             processControl: procs,
@@ -504,6 +504,9 @@ struct Harness {
             recoveryRetryDelay: retryDelay,
             reassertDelay: reassertDelay
         )
+        // Tests never put the real Mac to sleep.
+        manager.sleepMac = { XCTFail("unexpected sleep") }
+        return manager
     }
 }
 
