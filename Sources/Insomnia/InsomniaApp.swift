@@ -47,6 +47,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // No Dock icon even when run from `swift run` (the bundle has LSUIElement).
         NSApp.setActivationPolicy(.accessory)
+        #if DEBUG
+        // Only the Chats window, so it can be tried beside the installed app
+        // without a second copy touching sleep, power or the iPhone link.
+        if CommandLine.arguments.contains("--chats-only") {
+            NSApp.setActivationPolicy(.regular)
+            ChatsWindow.shared.show()
+            func value(_ name: String) -> String? {
+                CommandLine.arguments.first { $0.hasPrefix("--\(name)=") }.map { String($0.dropFirst(name.count + 3)) }
+            }
+            if let text = value("search") { ChatsWindow.shared.store.query = text }
+            if let id = value("chat") { ChatsWindow.shared.store.selection = .chat(id) }
+            return
+        }
+        #endif
         Log.info("launched")
         // Run once when moving the signed app to its new URL. Respect a disabled login item.
         if CommandLine.arguments.contains("--migrate-login"), manager.config.launchAtLogin {
@@ -59,24 +73,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.info("Noctal login item enabled: " + String(login.status == .enabled))
             } catch { Log.error("Noctal login migration: " + error.localizedDescription) }
         }
-        let settings = SettingsWindow { [manager, secrets, locationPermission] in
-            AnyView(
-                SettingsView(
-                    manager: manager,
-                    secrets: secrets,
-                    locationPermission: locationPermission
-                )
-            )
-        }
+        let settings = SettingsWindow { [manager] in AnyView(SettingsView(manager: manager)) }
         settingsWindow = settings
         statusItem = StatusItemController(manager: manager, status: status) { [weak settings] in
             settings?.show()
         }
         UsageDashboard.shared.attach(manager) { [weak self] in self?.statusItem?.toggleDropdown() }
+        if CommandLine.arguments.contains("--chats") { ChatsWindow.shared.show() }
         Task {
             await manager.reconcile()
-            MacLink.shared.connect(to: manager)
+            let linking = Task { await MacLink.shared.connect(to: manager) }
             if CommandLine.arguments.contains("--pair-iphone") {
+                await linking.value
                 let link = MacLink.shared
                 link.show()
                 if link.pair == nil {
@@ -101,6 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await manager.pollCodexUsage()
             } else if CommandLine.arguments.contains("--keep-awake-until-agents-finish") {
                 await manager.keepAwakeUntilAgentsFinish()
+            } else if CommandLine.arguments.contains("--keep-awake-indefinitely") {
+                await manager.keepAwakeIndefinitely()
             }
         }
     }
