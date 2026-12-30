@@ -453,7 +453,7 @@ struct MacLinkView: View {
                 }
                 TrustedPhones(link: link)
                 Text("Your paired phone can turn Noctal on or off, put this Mac to sleep, change every Noctal setting, and ask for a summary of a chat, written on this Mac.").font(.caption).foregroundStyle(.secondary)
-                Toggle("Include chat titles", isOn: Binding(get: { link.titles }, set: link.includeTitles))
+                Toggle("Include chat titles", isOn: Binding(get: { link.titles }, set: { link.includeTitles($0) }))
                 Divider()
                 Text("Away from this Wi-Fi").font(.headline)
                 VStack(alignment: .leading, spacing: 3) {
@@ -484,7 +484,7 @@ struct MacLinkView: View {
             } else {
                 Text("Check Codex and Claude from your phone.").font(.headline)
                 Text("Share plan readings, active and recent coding sessions, and the current sleep rule. The paired phone can turn Noctal on or off, put this Mac to sleep, change Noctal’s settings and ask for chat summaries. Full chats, files and account credentials stay on this Mac.")
-                Toggle("Include chat titles", isOn: Binding(get: { link.titles }, set: link.includeTitles))
+                Toggle("Include chat titles", isOn: Binding(get: { link.titles }, set: { link.includeTitles($0) }))
                 Text("Pair on the same Wi-Fi with local network access. After that your phone also reaches this Mac from other networks, end-to-end encrypted.")
                     .foregroundStyle(.secondary)
                 TrustedPhones(link: link)
