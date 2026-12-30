@@ -16,7 +16,7 @@ struct SessionDropdownView: View {
         let policy = wanted ?? rule.selectedPolicy
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: Binding(get: { manager.isActive }, set: changePower)) {
+                Toggle(isOn: Binding(get: { manager.isActive }, set: { changePower($0) })) {
                     Text("Keep your Mac awake").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .toggleStyle(.switch).disabled(busy)
@@ -27,7 +27,7 @@ struct SessionDropdownView: View {
                 }
             }
             Divider()
-            StopChoices(policy: Binding(get: { policy }, set: save), endsAt: manager.session?.stopAt,
+            StopChoices(policy: Binding(get: { policy }, set: { save($0) }), endsAt: manager.session?.stopAt,
                         lengths: manager.config.presets.map { Int($0 / 60) }, usual: Int(manager.config.defaultPreset / 60))
             Divider()
             Toggle(isOn: Binding(get: { manager.config.keepDisplayAwake }, set: {

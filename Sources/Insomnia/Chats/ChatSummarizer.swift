@@ -108,7 +108,9 @@ enum ChatSummarizer {
     }
     private static func tooLong(_ error: any Error) -> Bool {
         if case LanguageModelSession.GenerationError.exceededContextWindowSize = error { return true }
+        #if compiler(>=6.4)  // the macOS 27 SDK added this error
         if #available(macOS 27.0, *), case LanguageModelError.contextSizeExceeded = error { return true }
+        #endif
         return false
     }
 }
